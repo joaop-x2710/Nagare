@@ -1,19 +1,19 @@
-# Contribuindo
+# Contributing
 
-Projeto pessoal, só Windows. PRs pequenos e focados são bem-vindos.
+Personal project, Windows only. Small, focused PRs are welcome. The app UI is in Portuguese (PT-BR); keep user-facing text natural and concise.
 
-## Antes de abrir o PR
+## Before opening a PR
 
 ```powershell
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-## Regras do projeto
+## Project rules
 
-- O Nagare é um cliente. Nenhum PR pode adicionar fontes de conteúdo pré-configuradas, nomes de release groups como padrão, links de torrent, arquivos de mídia ou qualquer coisa que facilite pirataria. Fixtures de teste são sintéticos.
-- Código novo é `GPL-3.0-only`. Ao enviar um PR você concorda em licenciar sua contribuição assim.
-- Dependências: versão exata no `Cargo.toml`, de preferência publicada há mais de 7 dias, com licença compatível com a GPL-3.0. Atualize o `THIRD_PARTY_NOTICES.md` se mudar algo de terceiros.
-- Sem comentários que descrevem o que o código faz. Mensagens de erro e textos de UI em português natural.
+- Nagare is a client. No PR may add preconfigured content sources, default release group names, torrent links, media files or anything that facilitates piracy. Test fixtures are synthetic.
+- New code is `GPL-3.0-only`. By sending a PR you agree to license your contribution that way.
+- Dependencies: exact version in `Cargo.toml`, preferably published more than 7 days ago, with a license compatible with GPL-3.0. Update `THIRD_PARTY_NOTICES.md` if third-party material changes.
+- No comments that describe what the code does.
 
-Pedidos de remoção por direitos autorais: abra uma issue neste repositório.
+Copyright removal requests: open an issue in this repository.

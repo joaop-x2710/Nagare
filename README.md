@@ -2,13 +2,59 @@
 
 # Nagare
 
-**A Windows anime client in Rust: find an episode on a torrent index and watch it in mpv while it downloads.**
+**Cliente de anime para Windows em Rust: acha o episódio num índice de torrents e toca no mpv enquanto baixa.**
 
 [![License: GPL v3](https://img.shields.io/badge/license-GPLv3-E8FF2A?style=flat-square&labelColor=111)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-2024-E8FF2A?style=flat-square&labelColor=111)](https://www.rust-lang.org)
-[![Windows](https://img.shields.io/badge/platform-Windows-E8FF2A?style=flat-square&labelColor=111)](#build-from-source)
+[![Windows](https://img.shields.io/badge/platform-Windows-E8FF2A?style=flat-square&labelColor=111)](#compilar)
 
 </div>
+
+> [!WARNING]
+> O Nagare é um cliente: não fornece, não hospeda e não distribui nenhum conteúdo, e não vem com fontes de conteúdo pré-configuradas. Você é responsável por obter conteúdo por meios legais e por cumprir as leis do lugar onde mora. Projeto pessoal e não oficial, sem vínculo com AniList, Nyaa, ani.zip, mpv ou qualquer grupo de release. Pedidos sobre direitos autorais: abra uma issue neste repositório. Veja [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+Status: projeto pessoal, sem versão estável. Só Windows. Interface em português.
+
+## O que faz
+
+- **Busca e metadados:** AniList (busca pública, sem login) e api.ani.zip (títulos e numeração de episódios).
+- **Releases:** feed RSS do Nyaa. O app não vem com nenhum grupo de release. Na tela "Grupos" você escolhe de quais grupos o Nagare pode baixar sozinho; de qualquer outro ele só baixa com um clique seu.
+- **Torrent:** [librqbit](https://github.com/ikatson/rqbit), com streaming por faixa de bytes. O upload vem **desligado**: o Nagare baixa, mas não envia dados a outros usuários, a menos que você ligue em "Configurações". O cache em disco tem teto configurável (padrão 2 GB).
+- **Player:** `mpv.exe` embutido na janela por `--wid` e controlado por IPC, com a configuração do [mpv-anime-build](https://github.com/Chinna95P/mpv-anime-build) (Anime4K e cia.). A tela cheia fica sincronizada entre a janela e o mpv.
+- **Primeira abertura:** o Nagare baixa o mpv e a configuração do mpv-anime-build direto das fontes originais (cerca de 70 MB) para `%LOCALAPPDATA%\Nagare\mpv`. Este repositório não redistribui nada deles.
+
+## Compilar
+
+Requisitos: [Rust](https://rustup.rs) (edition 2024) e Windows 10 1803 ou mais novo (o app usa o `tar.exe` do sistema para extrair o mpv).
+
+```powershell
+cargo build --release
+cargo test
+```
+
+Para montar a pasta `mpv\` na mão (por exemplo, sem internet no app), rode `scripts\setup-mpv.ps1` (precisa de Git e 7-Zip no PATH) e deixe a pasta `mpv\` ao lado de `nagare.exe`. Quando ela existe, o app não baixa nada.
+
+## Roadmap
+
+- Instalador (`.msi`) e build assinado
+- Mais idiomas
+
+## Contribuir
+
+Issues e pull requests são bem-vindos. Leia o [CONTRIBUTING.md](CONTRIBUTING.md) antes (em inglês). Vulnerabilidades: [SECURITY.md](SECURITY.md). Conduta: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+## Créditos
+
+[mpv](https://mpv.io) e [mpv-anime-build](https://github.com/Chinna95P/mpv-anime-build) (Anime4K, uosc, thumbfast e outros, cada um com a sua licença). Metadados do [AniList](https://anilist.co) e do [ani.zip](https://ani.zip). Nomes, capas e demais obras que aparecem no app pertencem aos seus donos.
+
+## Licença
+
+[GPL-3.0-only](LICENSE). Copyright (C) 2026 yFarofa. Componentes de terceiros e suas licenças: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+---
+
+<details>
+<summary><b>English</b></summary>
 
 > [!WARNING]
 > Nagare is a client. It does not provide, host or distribute any content, and it ships with no content sources preconfigured. You are responsible for getting content by legal means and for following the laws where you live. Unofficial personal project, not affiliated with AniList, Nyaa, ani.zip, mpv or any release group. Copyright requests: open an issue in this repository. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
@@ -50,16 +96,5 @@ Issues and pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) fi
 ## License
 
 [GPL-3.0-only](LICENSE). Copyright (C) 2026 yFarofa. Third-party components and their licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
----
-
-<details>
-<summary><b>Português</b></summary>
-
-App de desktop para Windows que mostra a biblioteca de animes, acha o episódio num índice de torrents e toca no mpv enquanto baixa. Interface em Rust com GPUI; o player é o mpv com a configuração do mpv-anime-build.
-
-O Nagare é um cliente: não fornece, não hospeda e não distribui conteúdo, e não vem com fontes pré-configuradas. Você escolhe de quais grupos ele pode baixar sozinho. O upload vem desligado. Na primeira abertura ele baixa o mpv (cerca de 70 MB) direto da origem. Você é responsável por obter conteúdo por meios legais e por cumprir as leis do lugar onde mora. Pedidos de direitos autorais: abra uma issue.
-
-Para compilar: `cargo build --release`. Projeto pessoal, sem versão estável, só Windows.
 
 </details>

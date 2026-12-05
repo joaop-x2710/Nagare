@@ -1,7 +1,7 @@
-## O que muda
+## What changes
 
-## Como testei
+## How I tested
 
 - [ ] `cargo clippy --all-targets -- -D warnings`
 - [ ] `cargo test`
-- [ ] Não adiciona nome de release group, fonte de conteúdo, link de torrent nem arquivo de mídia
+- [ ] Adds no release group name, content source, torrent link or media file

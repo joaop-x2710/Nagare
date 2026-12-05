@@ -1,5 +1,5 @@
-# Segurança
+# Security
 
-Reporte vulnerabilidades pela aba **Security > Report a vulnerability** deste repositório (relato privado do GitHub). Não abra issue pública com detalhes de exploração.
+Report vulnerabilities through **Security > Report a vulnerability** on this repository (GitHub private reporting). Do not open a public issue with exploit details.
 
-Só a versão mais recente da `main` recebe correção.
+Only the latest `main` receives fixes.

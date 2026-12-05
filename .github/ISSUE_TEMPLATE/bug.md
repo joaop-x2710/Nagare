@@ -1,14 +1,14 @@
 ---
 name: Bug
-about: Algo não funciona como deveria
+about: Something does not work as it should
 ---
 
-**O que aconteceu**
+**What happened**
 
-**O que você esperava**
+**What you expected**
 
-**Como reproduzir**
+**How to reproduce**
 
-**Versão do Windows e do Nagare**
+**Windows and Nagare version**
 
-Não cole links de torrent, nomes de release groups nem logs com caminhos pessoais.
+Do not paste torrent links, release group names or logs with personal paths.
