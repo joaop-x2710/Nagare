@@ -1,0 +1,41 @@
+[package]
+name = "nagare"
+version = "0.0.0"
+edition = "2024"
+description = "Cliente de anime para Windows em Rust (GPUI + mpv)"
+repository = "https://github.com/joaop-x2710/Nagare"
+readme = "README.md"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.12" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12" }
+gpui-component = "=0.10.0"
+raw-window-handle = "=0.6.2"
+regex = "=1.13.1"
+reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
+quick-xml = "=0.42.0"
+anyhow = "=1.0.104"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
+librqbit = { version = "=9.1.0", features = ["http-api", "tracing-subscriber-utils", "disable-upload"] }
+librqbit-dualstack-sockets = "=0.7.0"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "time"] }
+getrandom = "=0.4.3"
+sha2 = "=0.10.9"
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["macros", "rt"] }

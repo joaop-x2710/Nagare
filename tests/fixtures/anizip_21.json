@@ -1,0 +1,28 @@
+{
+ "episodes": {
+  "1": {
+   "seasonNumber": 1,
+   "episodeNumber": 1,
+   "absoluteEpisodeNumber": 1,
+   "title": {
+    "en": "Episode 1"
+   }
+  },
+  "2": {
+   "seasonNumber": 1,
+   "episodeNumber": 2,
+   "absoluteEpisodeNumber": 2,
+   "title": {
+    "en": "Episode 2"
+   }
+  },
+  "3": {
+   "seasonNumber": 1,
+   "episodeNumber": 3,
+   "absoluteEpisodeNumber": 3,
+   "title": {
+    "en": "Episode 3"
+   }
+  }
+ }
+}
