@@ -180,6 +180,7 @@ fn open(
     if let Some(prev) = before.filter(|p| *p != s.info_hash) {
         drop_release(&shared.db, engine, &prev);
     }
+    cache::sweep(&shared.db, engine, cache::cap_bytes(shared.db.cache_cap_gb()));
     Ok((s.info_hash, s.file_name, events, complete))
 }
 

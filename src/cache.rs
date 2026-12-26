@@ -16,11 +16,12 @@ pub struct CacheEntry {
     pub active: bool,
 }
 
-/// Hashes a apagar para o cache caber no teto. Só assistidos e fora de reprodução entram.
+/// Hashes a apagar para o cache caber no teto: assistidos primeiro, depois os não assistidos, do mais antigo ao mais novo.
+/// Só o que está em reprodução nunca entra.
 pub fn to_evict(entries: &[CacheEntry], cap: u64) -> Vec<String> {
     let mut total: u64 = entries.iter().map(|e| e.bytes).sum();
-    let mut candidatos: Vec<&CacheEntry> = entries.iter().filter(|e| e.watched && !e.active).collect();
-    candidatos.sort_by_key(|e| e.last_played);
+    let mut candidatos: Vec<&CacheEntry> = entries.iter().filter(|e| !e.active).collect();
+    candidatos.sort_by_key(|e| (!e.watched, e.last_played));
     let mut apagar = Vec::new();
     for e in candidatos {
         if total <= cap {
@@ -69,14 +70,15 @@ mod tests {
     }
 
     #[test]
-    fn nunca_apaga_ativo_nem_nao_assistido_mesmo_acima_do_teto() {
+    fn apaga_nao_assistido_depois_dos_assistidos_e_nunca_o_ativo() {
         let v = [
             e("ativo", 100, true, 1, true),
-            e("nao_visto", 100, false, 2, false),
+            e("nao_visto_novo", 100, false, 4, false),
+            e("nao_visto_velho", 100, false, 2, false),
             e("visto", 50, true, 3, false),
         ];
-        assert_eq!(to_evict(&v, 10), ["visto"]);
-        let sem_candidatos = [e("ativo", 100, true, 1, true), e("nao_visto", 100, false, 2, false)];
-        assert!(to_evict(&sem_candidatos, 10).is_empty());
+        assert_eq!(to_evict(&v, 300), ["visto"]);
+        assert_eq!(to_evict(&v, 200), ["visto", "nao_visto_velho"]);
+        assert_eq!(to_evict(&v, 10), ["visto", "nao_visto_velho", "nao_visto_novo"]);
     }
 }

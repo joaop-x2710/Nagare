@@ -221,7 +221,7 @@ impl Engine {
                     (ext == "mkv" || ext == "mp4").then_some((i, name, f.len))
                 })
                 .collect();
-            let (idx, name, len) = choose(&videos, episode, target, ids, file)?;
+            let (idx, name, _) = choose(&videos, episode, target, ids, file)?;
             let (id, handle) = match self
                 .add(
                     torrent_url,
@@ -251,6 +251,8 @@ impl Engine {
             };
             let info_hash = handle.info_hash().as_string();
             self.streaming.lock().unwrap().insert(info_hash.clone());
+            let only = handle.only_files().unwrap_or_else(|| vec![idx]);
+            let selected: u64 = videos.iter().filter(|v| only.contains(&v.0)).map(|v| v.2).sum();
             Ok(Stream {
                 url: format!(
                     "http://nagare:{}@127.0.0.1:{}/torrents/{id}/stream/{idx}",
@@ -258,7 +260,7 @@ impl Engine {
                 ),
                 info_hash,
                 file_name: name,
-                total_bytes: len,
+                total_bytes: selected,
             })
         })
     }
