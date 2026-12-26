@@ -3,6 +3,7 @@ pub mod art;
 pub mod episodes;
 pub mod filters;
 pub mod groups;
+pub mod home;
 pub mod library;
 pub mod player_view;
 pub mod search;

@@ -42,7 +42,6 @@ impl Blur {
 pub enum Kind {
     Cover,
     Backdrop(Blur),
-    #[allow(dead_code)] // parte 3
     Highlight { scene: String, blur: Blur },
     Card { covers: Vec<String> },
 }
@@ -348,6 +347,13 @@ fn backdrop(source: &RgbaImage, w: u32, h: u32, blur: Blur, scale: f32) -> RgbaI
         p.0[3] = 255;
     }
     out
+}
+
+/// Foto da janela (BGRA) desfocada em 1 rem, para o fundo da busca. A GPU estica o resto.
+pub fn frosted(shot: &RgbaImage, rem: f32) -> Arc<RenderImage> {
+    let (w, h) = ((shot.width() / 8).max(1), (shot.height() / 8).max(1));
+    let small = imageops::resize(shot, w, h, imageops::FilterType::Triangle);
+    Arc::new(RenderImage::new(vec![Frame::new(imageops::fast_blur(&small, rem / 8.))]))
 }
 
 fn coverage(x: u32, y: u32, w: f32, h: f32, radius: f32) -> u32 {

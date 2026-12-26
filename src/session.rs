@@ -337,6 +337,10 @@ impl Session {
     }
 }
 
+pub fn ask_seen(entry: Option<Option<ListEntry>>, episode: u32) -> bool {
+    entry.is_some_and(|e| episode > e.map_or(0, |e| e.progress))
+}
+
 // Fora da lista não tem volta: desfazer seria remover.
 fn undo(before: Option<ListEntry>, change: Change, after: ListEntry) -> Option<Change> {
     let before = before?;
@@ -448,6 +452,14 @@ mod tests {
         assert_eq!(undo(None, mark, have(Status::Completed, 12, None)), None);
         assert_eq!(undo(Some(watching), Change::Score(85), have(Status::Current, 4, Some(8.5))), None);
         assert_eq!(undo(Some(watching), Change::Status(Status::Current), watching), None);
+    }
+
+    #[test]
+    fn quando_perguntar_se_foi_visto() {
+        assert!(!ask_seen(None, 1));
+        assert!(ask_seen(Some(None), 1));
+        let seen = Some(Some(have(Status::Current, 4, None)));
+        assert!(ask_seen(seen, 5) && !ask_seen(seen, 4) && !ask_seen(seen, 3));
     }
 
     #[test]

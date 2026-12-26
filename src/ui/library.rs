@@ -56,7 +56,7 @@ fn columns(panel: f32) -> Columns {
     Columns { genres: panel > 100., format: panel > 76., year: panel > 64. }
 }
 
-fn footer<Tz: chrono::TimeZone>(e: &Entry, now: i64, tz: &Tz) -> (String, Option<String>) {
+pub(crate) fn footer<Tz: chrono::TimeZone>(e: &Entry, now: i64, tz: &Tz) -> (String, Option<String>) {
     let (a, seen) = (&e.anime, e.list.progress);
     let premiere = a.start.filter(|_| a.upcoming).and_then(|d| date::premiere(d.year, d.month, d.day));
     let left = match (premiere, a.episodes) {

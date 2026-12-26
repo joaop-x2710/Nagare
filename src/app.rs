@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use gpui::{
@@ -30,9 +30,10 @@ use crate::{
         art::Art,
         episodes::EpisodesView,
         groups::GroupsView,
+        home::HomeView,
         library::LibraryView,
         player_view::PlayerView,
-        search::SearchView,
+        search::{self, SearchView},
         settings::SettingsView,
         shape,
         shell::History,
@@ -53,6 +54,7 @@ pub struct Shared {
     pub demo: bool,
     pub session: Entity<Session>,
     pub art: Entity<Art>,
+    last_request: Arc<tokio::sync::Mutex<Option<Instant>>>,
 }
 
 impl Shared {
@@ -64,6 +66,25 @@ impl Shared {
     {
         let task = self.rt.spawn(f);
         async move { task.await.expect("tarefa de rede caiu") }
+    }
+
+    /// `net` para pedido público ao AniList: a demonstração guarda 2,5 s entre um e outro.
+    pub fn paced<T, F>(&self, f: F) -> impl Future<Output = T> + use<T, F>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        let (last, demo) = (self.last_request.clone(), self.demo);
+        self.net(async move {
+            if demo {
+                let mut last = last.lock().await;
+                if let Some(at) = *last {
+                    tokio::time::sleep_until((at + Duration::from_millis(2500)).into()).await;
+                }
+                *last = Some(Instant::now());
+            }
+            f.await
+        })
     }
 }
 
@@ -110,12 +131,14 @@ pub enum Screen {
 
 pub struct Nagare {
     pub(crate) shared: Shared,
+    home: Entity<HomeView>,
     search: Entity<SearchView>,
+    opening_search: bool,
     pub(crate) history: History<Screen>,
     pub(crate) nav: u64,
     host: Rc<Host>,
     gpui_hwnd: isize,
-    _subs: [Subscription; 4],
+    _subs: [Subscription; 5],
 }
 
 impl Nagare {
@@ -125,7 +148,7 @@ impl Nagare {
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("runtime tokio"));
         let art = cx.new(|_| Art::new(http.clone(), rt.clone(), &dir));
         let session = cx.new(|_| Session::new());
-        let shared = Shared { http, rt, db, engine: Arc::default(), mpv: Arc::default(), dir: dir.clone(), demo, session, art };
+        let shared = Shared { http, rt, db, engine: Arc::default(), mpv: Arc::default(), dir: dir.clone(), demo, session, art, last_request: Arc::default() };
         let RawWindowHandle::Win32(h) = window.window_handle().expect("HWND da janela").as_raw() else {
             unreachable!("só Windows")
         };
@@ -135,7 +158,12 @@ impl Nagare {
         }
         shared.session.update(cx, |s, cx| s.open(&shared, window, cx));
         shared.art.update(cx, |a, cx| a.sweep_disk(cx));
+        let root = cx.weak_entity();
+        let home = cx.new(|cx| HomeView::new(shared.clone(), root.clone(), cx));
+        home.update(cx, |h, cx| h.visit(cx));
+        let search = cx.new(|cx| SearchView::new(shared.clone(), root, home.clone(), window, cx));
         let _subs = [
+            cx.observe(&search, |_, _, cx| cx.notify()),
             cx.observe(&shared.session, |_, _, cx| cx.notify()),
             cx.observe(&shared.art, |_, _, cx| cx.notify()),
             cx.observe_window_bounds(window, |_, window, cx| fit_text(window, cx)),
@@ -143,9 +171,10 @@ impl Nagare {
             cx.observe_keystrokes(|this, e, window, cx| this.shortcut(e, window, cx)),
         ];
         fit_text(window, cx);
-        let root = cx.weak_entity();
         Nagare {
-            search: cx.new(|cx| SearchView::new(shared.clone(), root, window, cx)),
+            home,
+            search,
+            opening_search: false,
             shared,
             history: History::new(Screen::Home),
             nav: 0,
@@ -156,6 +185,7 @@ impl Nagare {
     }
 
     fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.dismiss(cx));
         self.history.go(screen);
         self.nav += 1;
         cx.notify();
@@ -166,6 +196,9 @@ impl Nagare {
             let shared = self.shared.clone();
             self.shared.session.update(cx, |s, cx| s.refresh_if_stale(&shared, window, cx));
         }
+        if matches!(self.history.current(), Screen::Home) {
+            self.home.update(cx, |h, cx| h.visit(cx));
+        }
     }
 
     pub fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -175,11 +208,34 @@ impl Nagare {
         }
     }
 
+    /// A busca abre por cima da tela em que a pessoa está, menos o player.
     pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.go_home(window, cx);
-        // o campo só existe depois do próximo desenho
-        let search = self.search.clone();
-        window.defer(cx, move |window, cx| search.update(cx, |s, cx| s.focus(window, cx)));
+        if self.search.read(cx).open {
+            self.search.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            self.open_search_for(String::new(), window, cx);
+        }
+    }
+
+    pub fn open_search_for(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.opening_search || self.player().is_some() {
+            return;
+        }
+        self.opening_search = true;
+        let hwnd = self.gpui_hwnd;
+        cx.spawn_in(window, async move |this, cx| {
+            // fora do `update`: o PrintWindow manda mensagens para a própria janela
+            let shot = search::window_photo(hwnd);
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.opening_search = false;
+                if this.player().is_none() {
+                    this.nav += 1;
+                    this.search.update(cx, |s, cx| s.show(shot, query, window, cx));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_library(&mut self, status: Option<Status>, window: &mut Window, cx: &mut Context<Self>) {
@@ -197,11 +253,6 @@ impl Nagare {
         let view = cx.new(|cx| LibraryView::new(shared, root, status, genre, window, cx));
         self.go(Screen::Library(view), cx);
         self.refresh_list(window, cx);
-    }
-
-    pub fn open_search_for(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_search(window, cx);
-        self.search.update(cx, |s, cx| s.set_query(query, window, cx));
     }
 
     pub fn open_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -224,6 +275,13 @@ impl Nagare {
         let (shared, root) = (self.shared.clone(), cx.weak_entity());
         let view = cx.new(|cx| EpisodesView::new(shared, root, anime, window, cx));
         self.go(Screen::Episodes(view), cx);
+    }
+
+    pub fn watch(&mut self, anime: Anime, episode: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_episodes(anime, window, cx);
+        if let Screen::Episodes(e) = self.history.current() {
+            e.update(cx, |e, cx| e.play_when_ready(episode, cx));
+        }
     }
 
     fn shortcut(&mut self, e: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,6 +322,9 @@ impl Nagare {
     }
 
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.read(cx).open {
+            return self.search.update(cx, |s, cx| s.close(window, cx));
+        }
         // o player tem o próprio "Voltar" (para o mpv e salva o progresso), que acaba no `close_player`
         if let Some(player) = self.player() {
             window.defer(cx, move |window, cx| player.update(cx, |p, cx| p.back(window, cx)));
@@ -421,7 +482,7 @@ impl Render for Nagare {
         )
         .absolute();
         let content = match self.history.current() {
-            Screen::Home => self.search.clone().into_any_element(),
+            Screen::Home => self.home.clone().into_any_element(),
             Screen::Library(l) => l.clone().into_any_element(),
             Screen::Episodes(e) => e.clone().into_any_element(),
             Screen::Player(p) => p.clone().into_any_element(),
@@ -439,8 +500,10 @@ impl Render for Nagare {
             div().flex_1().min_h_0().mx(rems(0.5)).mb(rems(0.5)).child(panel)
         };
         let bar = (!player).then(|| self.render_bar(window, cx));
+        let search = (!player && self.search.read(cx).open).then(|| self.search.clone());
         div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(p.moldura)
@@ -457,5 +520,6 @@ impl Render for Nagare {
             .child(mouse_back)
             .children(bar)
             .child(body)
+            .children(search)
     }
 }

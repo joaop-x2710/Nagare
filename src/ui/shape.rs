@@ -119,7 +119,6 @@ pub fn icon_button(id: impl Into<ElementId>, icon: &str, cx: &App) -> Button {
     capsule(id, transparent_black(), p.suave, p.cartao, cx).icon(super::icon(icon)).size(rems(2.25)).px_0()
 }
 
-#[allow(dead_code)] // parte 3: "Novo", "Visto"
 pub fn badge(text: impl Into<SharedString>, new: bool, cx: &App) -> Div {
     let p = Paleta::get(cx);
     let (color, fg) = if new { (p.acento_fraco, p.acento) } else { (white().opacity(0.09), p.suave) };

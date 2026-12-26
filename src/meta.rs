@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 #[derive(Debug, Clone, Default)]
 pub struct Anime {
@@ -56,14 +56,6 @@ pub struct Airing {
 
 impl Anime {
     /// Episódios que já saíram.
-    pub fn available(&self) -> u32 {
-        match (self.next_airing, self.episodes) {
-            (Some(n), _) => n.episode.saturating_sub(1),
-            (None, _) if self.upcoming => 0,
-            (None, e) => e.unwrap_or(0),
-        }
-    }
-
     pub fn aired(&self, progress: u32, now: i64) -> u32 {
         match self.next_airing {
             _ if self.upcoming => 0,
@@ -81,7 +73,23 @@ macro_rules! media_fields {
 }
 pub(crate) use media_fields;
 
-const SEARCH_QUERY: &str = concat!("query($q:String){Page(perPage:20){media(search:$q,type:ANIME){", media_fields!(), "}}}");
+const SEARCH_QUERY: &str = concat!(
+    "query($q:String){Page:Page(perPage:12){media(search:$q,type:ANIME,isAdult:false,sort:SEARCH_MATCH){",
+    media_fields!(),
+    "}}rec:Page(perPage:1){media(search:$q,type:ANIME,isAdult:false,sort:SEARCH_MATCH){id recommendations(sort:RATING_DESC,perPage:9){nodes{mediaRecommendation{type isAdult ",
+    media_fields!(),
+    "}}}}}}"
+);
+
+const TRENDING_QUERY: &str = concat!(
+    "query($s:MediaSeason,$y:Int){Page(perPage:30){media(season:$s,seasonYear:$y,type:ANIME,isAdult:false,sort:TRENDING_DESC){",
+    media_fields!(),
+    "}}}"
+);
+
+const AIRING_QUERY: &str = "query($ids:[Int],$de:Int,$ate:Int,$p:Int){Page(page:$p,perPage:50){pageInfo{hasNextPage} airingSchedules(mediaId_in:$ids,airingAt_greater:$de,airingAt_lesser:$ate,sort:TIME){episode airingAt mediaId}}}";
+/// Passo entre páginas da agenda: o AniList aceita 30 pedidos por minuto e recusa rajada.
+const PAGE_GAP: Duration = Duration::from_millis(2500);
 
 #[derive(Deserialize)]
 struct SearchResponse {
@@ -91,6 +99,34 @@ struct SearchResponse {
 struct SearchData {
     #[serde(rename = "Page")]
     page: Page,
+    rec: Option<RecPage>,
+}
+#[derive(Deserialize)]
+struct RecPage {
+    media: Vec<RecOf>,
+}
+#[derive(Deserialize)]
+struct RecOf {
+    id: i64,
+    recommendations: Option<Recommendations>,
+}
+#[derive(Deserialize)]
+struct Recommendations {
+    nodes: Option<Vec<Option<Node>>>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Node {
+    media_recommendation: Option<Recommended>,
+}
+#[derive(Deserialize)]
+struct Recommended {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[serde(rename = "isAdult")]
+    is_adult: Option<bool>,
+    #[serde(flatten)]
+    media: Media,
 }
 #[derive(Deserialize)]
 struct Page {
@@ -145,9 +181,27 @@ struct Studio {
     name: Option<String>,
 }
 
-pub fn parse_search(json: &str) -> Result<Vec<Anime>> {
+#[derive(Default)]
+pub struct Search {
+    pub found: Vec<Anime>,
+    pub similar: Vec<Anime>,
+    pub similar_to: Option<i64>,
+}
+
+pub fn parse_search(json: &str) -> Result<Search> {
     let r: SearchResponse = serde_json::from_str(json).context("resposta do AniList inválida")?;
-    Ok(r.data.page.media.into_iter().map(Anime::from).collect())
+    let found = r.data.page.media.into_iter().map(Anime::from).collect();
+    let top = r.data.rec.and_then(|p| p.media.into_iter().next());
+    let similar_to = top.as_ref().map(|t| t.id);
+    let similar = top
+        .and_then(|t| t.recommendations?.nodes)
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n?.media_recommendation)
+        .filter(|r| r.kind.as_deref() == Some("ANIME") && r.is_adult != Some(true))
+        .map(|r| Anime::from(r.media))
+        .collect();
+    Ok(Search { found, similar, similar_to })
 }
 
 impl From<Media> for Anime {
@@ -187,12 +241,74 @@ impl From<Media> for Anime {
     }
 }
 
-pub async fn search_anime(http: &reqwest::Client, q: &str) -> Result<Vec<Anime>> {
-    let body = serde_json::json!({ "query": SEARCH_QUERY, "variables": { "q": q } });
-    let text = async { http.post("https://graphql.anilist.co").header("content-type", "application/json").body(body.to_string()).send().await?.error_for_status()?.text().await }
-        .await
-        .map_err(|e| anyhow::anyhow!("Não consegui falar com o AniList: {e}"))?;
-    parse_search(&text).map_err(|e| anyhow::anyhow!("O AniList respondeu algo que não entendi: {e}"))
+async fn ask(http: &reqwest::Client, body: serde_json::Value) -> Result<String> {
+    let text = async { http.post("https://graphql.anilist.co").header("content-type", "application/json").body(body.to_string()).send().await?.error_for_status()?.text().await };
+    text.await.context("pedido ao AniList")
+}
+
+pub async fn search_anime(http: &reqwest::Client, q: &str) -> Result<Search> {
+    parse_search(&ask(http, serde_json::json!({ "query": SEARCH_QUERY, "variables": { "q": q } })).await?)
+}
+
+pub fn season(month: u32) -> &'static str {
+    ["WINTER", "SPRING", "SUMMER", "FALL"][((month.clamp(1, 12) - 1) / 3) as usize]
+}
+
+pub async fn trending(http: &reqwest::Client, season: &str, year: i32) -> Result<Vec<Anime>> {
+    let body = serde_json::json!({ "query": TRENDING_QUERY, "variables": { "s": season, "y": year } });
+    Ok(parse_search(&ask(http, body).await?)?.found)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Aired {
+    pub episode: u32,
+    #[serde(rename = "airingAt")]
+    pub at: i64,
+    #[serde(rename = "mediaId")]
+    pub media_id: i64,
+}
+
+fn parse_airing(json: &str) -> Result<(Vec<Aired>, bool)> {
+    #[derive(Deserialize)]
+    struct Response {
+        data: Data,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        #[serde(rename = "Page")]
+        page: Schedules,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Schedules {
+        page_info: Info,
+        airing_schedules: Vec<Aired>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Info {
+        has_next_page: Option<bool>,
+    }
+    let page = serde_json::from_str::<Response>(json).context("agenda do AniList inválida")?.data.page;
+    Ok((page.airing_schedules, page.page_info.has_next_page == Some(true)))
+}
+
+/// O que sai entre `from` (inclusive) e `to` (exclusive) dos animes `ids`, sem login.
+pub async fn airing(http: &reqwest::Client, ids: &[i64], from: i64, to: i64) -> Result<Vec<Aired>> {
+    let mut all = Vec::new();
+    // shortcut: para em 500 lançamentos na semana, subir se uma lista passar disso
+    for page in 1..=10 {
+        if page > 1 {
+            tokio::time::sleep(PAGE_GAP).await;
+        }
+        let body = serde_json::json!({ "query": AIRING_QUERY, "variables": { "ids": ids, "de": from - 1, "ate": to, "p": page } });
+        let (found, more) = parse_airing(&ask(http, body).await?)?;
+        all.extend(found);
+        if !more {
+            break;
+        }
+    }
+    Ok(all)
 }
 
 #[derive(Deserialize)]
@@ -283,7 +399,7 @@ mod tests {
 
     #[test]
     fn parse_busca() {
-        let r = parse_search(include_str!("../tests/fixtures/anilist_search.json")).unwrap();
+        let r = parse_search(include_str!("../tests/fixtures/anilist_search.json")).unwrap().found;
         assert!(r.len() > 3);
         assert_eq!(r[0].title, "Example Show: English Title");
         assert_eq!(r[0].romaji, "Example Show");
@@ -299,19 +415,28 @@ mod tests {
     #[test]
     fn parse_busca_com_episodio_no_ar() {
         let json = r#"{"data":{"Page":{"media":[{"id":1,"title":{"romaji":"A","english":null},"episodes":null,"nextAiringEpisode":{"episode":8,"airingAt":1798300800},"coverImage":{"large":"u"}}]}}}"#;
-        let r = parse_search(json).unwrap();
+        let r = parse_search(json).unwrap().found;
         assert_eq!(r[0].next_airing, Some(Airing { episode: 8, airing_at: 1798300800 }));
-        assert_eq!(r[0].available(), 7);
+        assert_eq!(r[0].aired(0, 0), 7);
     }
 
     #[test]
-    fn available_cai_no_total_ou_zero() {
-        let a = |episodes, next_airing| Anime { id: 1, episodes, next_airing, ..Default::default() };
-        let ep8 = Some(Airing { episode: 8, airing_at: 0 });
-        assert_eq!(a(Some(26), None).available(), 26);
-        assert_eq!(a(Some(26), ep8).available(), 7);
-        assert_eq!(a(None, None).available(), 0);
-        assert_eq!(Anime { upcoming: true, ..a(Some(12), None) }.available(), 0);
+    fn busca_traz_parecidos_sem_adulto_nem_manga() {
+        let json = r#"{"data":{"Page":{"media":[]},"rec":{"media":[{"id":7,"recommendations":{"nodes":[
+            {"mediaRecommendation":{"id":1,"type":"ANIME","isAdult":false}},
+            {"mediaRecommendation":{"id":2,"type":"MANGA","isAdult":false}},
+            {"mediaRecommendation":{"id":3,"type":"ANIME","isAdult":true}},
+            {"mediaRecommendation":null},null]}}]}}}"#;
+        let r = parse_search(json).unwrap();
+        assert_eq!((r.similar_to, r.similar.iter().map(|a| a.id).collect::<Vec<_>>()), (Some(7), vec![1]));
+    }
+
+    #[test]
+    fn agenda_e_temporada() {
+        let json = r#"{"data":{"Page":{"pageInfo":{"hasNextPage":true},"airingSchedules":[{"episode":3,"airingAt":100,"mediaId":9}]}}}"#;
+        assert_eq!(parse_airing(json).unwrap(), (vec![Aired { episode: 3, at: 100, media_id: 9 }], true));
+        assert!(parse_airing(r#"{"data":{"Page":null}}"#).is_err());
+        assert_eq!([1, 3, 4, 9, 10, 12].map(season), ["WINTER", "WINTER", "SPRING", "SUMMER", "FALL", "FALL"]);
     }
 
     #[test]

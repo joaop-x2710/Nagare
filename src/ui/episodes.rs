@@ -8,7 +8,7 @@ use std::{
 
 use chrono::{Local, TimeZone};
 use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, Hsla, PathBuilder, Pixels, SharedString, Size, Subscription, Task,
+    AnyElement, App, Context, Div, Entity, FontWeight, Hsla, PathBuilder, Pixels, SharedString, Size, Subscription, Task,
     WeakEntity, Window, canvas, div, img, point, prelude::*, px, rems, rgba, size, transparent_black, white,
 };
 use gpui_component::{
@@ -23,12 +23,12 @@ use gpui_component::{
 
 use crate::{
     anilist::{self, AuthError, Change, ListEntry, Status},
-    app::{Nagare, Shared},
+    app::{Nagare, Screen, Shared},
     date,
     meta::{self, Anime, EpKey},
     nyaa::{self, Candidate},
     release,
-    session::{Saved, Session},
+    session::{Saved, Session, ask_seen},
     ui::{
         self, account, art,
         filters::format_label,
@@ -67,7 +67,7 @@ fn ep_button(episode: u32, progress: u32) -> Option<EpButton> {
     }
 }
 
-fn resume(pos: f64, dur: f64) -> Option<(f32, u32)> {
+pub(crate) fn resume(pos: f64, dur: f64) -> Option<(f32, u32)> {
     let ratio = pos / dur;
     (pos > 0. && dur > 0. && ratio < 0.85).then(|| (ratio as f32, ((dur - pos) / 60.).ceil() as u32))
 }
@@ -128,9 +128,15 @@ pub struct EpisodesView {
     /// Altura da ficha no último desenho: a lista virtual precisa dela antes de desenhar.
     ficha: Rc<Cell<f32>>,
     open_at: bool,
+    /// A faixa da pergunta está neste desenho: a lista virtual precisa da altura antes.
+    asked: bool,
     _subs: [Subscription; 3],
     watched: HashSet<u32>,
     busy: Option<u32>,
+    /// Episódio pedido antes de o ani.zip responder: a busca no Nyaa precisa da chave dele.
+    pending: Option<u32>,
+    /// Episódio que o player deixou quase todo visto: a página pergunta.
+    ask: Option<u32>,
     fora: Option<Fora>,
     task: Option<Task<()>>,
 }
@@ -147,11 +153,15 @@ impl EpisodesView {
         let fetched = shared.net(async move { meta::episode_data(&http, id).await });
         cx.spawn_in(window, async move |this, cx| {
             let data = fetched.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.titles = data.titles;
                 this.keys = data.keys;
                 this.images = data.images;
                 this.dates = data.dates.into_iter().filter_map(|(n, d)| Some((n, date::air_date(&d, &Local)?))).collect();
+                if let Some(episode) = this.pending.take() {
+                    this.busy = None;
+                    this.play(episode, window, cx);
+                }
                 cx.notify();
             });
         })
@@ -171,6 +181,9 @@ impl EpisodesView {
             cx.subscribe_in(&shared.session, window, |this, _: &Entity<Session>, saved: &Saved, window, cx| {
                 if saved.media_id != this.anime.id {
                     return;
+                }
+                if this.ask.is_some_and(|n| saved.entry.is_some_and(|e| e.progress >= n)) {
+                    this.ask = None;
                 }
                 match saved.entry {
                     Some(entry) => this.show_entry(Some(entry), window, cx),
@@ -207,9 +220,12 @@ impl EpisodesView {
             scroll: VirtualListScrollHandle::new(),
             ficha: Rc::default(),
             open_at: true,
+            asked: false,
             _subs,
             watched,
             busy: None,
+            pending: None,
+            ask: None,
             fora: None,
             task: None,
         };
@@ -319,10 +335,71 @@ impl EpisodesView {
         cx.notify();
     }
 
+    pub fn play_when_ready(&mut self, episode: u32, cx: &mut Context<Self>) {
+        (self.busy, self.pending) = (Some(episode), Some(episode));
+        cx.notify();
+    }
+
+    pub fn ask_about(&mut self, episode: u32, cx: &mut Context<Self>) {
+        self.ask = Some(episode);
+        cx.notify();
+    }
+
+    /// `None` = sem conta, `Some(None)` = fora da lista.
+    pub fn known_entry(&self, cx: &App) -> Option<Option<ListEntry>> {
+        match self.account {
+            Account::Ready(entry) => Some(entry),
+            Account::SignedOut => None,
+            _ => {
+                let session = self.shared.session.read(cx);
+                session.data().is_some().then(|| session.entry(self.anime.id))
+            }
+        }
+    }
+
+    pub fn episode_art(&self, episode: u32) -> (Option<String>, Option<String>) {
+        (self.images.get(&episode).cloned(), self.titles.get(&episode).cloned())
+    }
+
+    fn asking(&self, cx: &App) -> Option<u32> {
+        self.ask.filter(|&n| !self.shared.session.read(cx).saving && ask_seen(self.known_entry(cx), n))
+    }
+
+    fn question(&self, episode: u32, cx: &mut Context<Self>) -> Div {
+        let p = Paleta::get(cx);
+        let text = format!("Você viu quase todo o episódio {episode}. Marcar como visto?");
+        let mark = shape::primary("visto-sim", cx).label("Marcar como visto").on_click(cx.listener(move |this, _, window, cx| {
+            let Some(entry) = this.known_entry(cx) else { return };
+            let (shared, anime) = (this.shared.clone(), this.anime.clone());
+            let change = anilist::mark(entry, episode, anime.episodes);
+            this.shared.session.update(cx, |s, cx| s.save(&shared, anime, entry, change, window, cx));
+        }));
+        let no = shape::button("visto-nao", cx).label("Agora não").on_click(cx.listener(|this, _, _, cx| {
+            this.ask = None;
+            cx.notify();
+        }));
+        shape::surface(rems(1.25), p.cartao, p.contorno, None)
+            .mt(rems(0.75))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rems(0.5))
+            .p(rems(0.75))
+            .pl(rems(1.5))
+            .child(div().relative().mr_auto().font_weight(FontWeight::SEMIBOLD).child(text))
+            .child(div().relative().child(mark))
+            .child(div().relative().child(no))
+    }
+
     /// Busca o episódio no Nyaa e toca o melhor release liberado; sem liberado, abre o diálogo.
     pub fn play(&mut self, episode: u32, window: &mut Window, cx: &mut Context<Self>) {
         if self.shared.demo {
-            return ui::toast("Modo de demonstração: sem torrent.", window, cx);
+            // só na demonstração, para fotografar o fim do episódio e a pergunta sem mpv
+            return match std::env::var("NAGARE_DEMO_PLAY").as_deref() {
+                Ok("fim") => self.open_player(episode, Vec::new(), Vec::new(), 0, false, window, cx),
+                Ok("faixa") => self.ask_about(episode, cx),
+                _ => ui::toast("Modo de demonstração: sem torrent.", window, cx),
+            };
         }
         self.busy = Some(episode);
         let (http, groups, queries) = (self.shared.http.clone(), self.shared.db.groups(), queries(&self.anime, episode));
@@ -386,7 +463,13 @@ impl EpisodesView {
         cx: &mut Context<Self>,
     ) {
         let (anime, target) = (self.anime.clone(), self.keys.get(&episode).copied());
-        let _ = self.root.update(cx, |root, cx| root.open_player(anime, episode, target, releases, other_seasons, idx, auto, window, cx));
+        let page = cx.entity();
+        let _ = self.root.update(cx, |root, cx| {
+            // a pessoa pode ter saído desta página enquanto o Nyaa respondia
+            if matches!(root.history.current(), Screen::Episodes(e) if *e == page) {
+                root.open_player(anime, episode, target, releases, other_seasons, idx, auto, window, cx);
+            }
+        });
     }
 
     fn baixar_mesmo_assim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -454,7 +537,7 @@ fn badge(r: &release::Release) -> Option<String> {
 }
 
 /// Linha de release: grupo, selo de temporada, título, resolução, seeders, tamanho, selo de confiável.
-pub fn release_row(c: &Candidate, selected: bool, cx: &gpui::App) -> gpui::Div {
+pub fn release_row(c: &Candidate, selected: bool, cx: &App) -> gpui::Div {
     let t = cx.theme();
     div()
         .flex()
@@ -484,7 +567,7 @@ pub fn release_row(c: &Candidate, selected: bool, cx: &gpui::App) -> gpui::Div {
 }
 
 /// Triângulo cheio: o Lucide só traz o contorno.
-fn play_triangle(side: f32, color: Hsla) -> Div {
+pub(crate) fn play_triangle(side: f32, color: Hsla) -> Div {
     let paint = canvas(
         |_, _, _| {},
         move |b, _, window, _| {
@@ -936,6 +1019,7 @@ impl EpisodesView {
             0 if self.ficha.get() > 0. => self.ficha.get() + 1.5 * m.rem,
             0 => 23.5 * m.rem,
             r if r == rows - 1 => 2.5 * m.rem,
+            1 if self.asked => 10.25 * m.rem,
             1 => 5.5 * m.rem,
             _ => m.card * 9. / 16. + 6.1 * m.rem,
         }
@@ -950,6 +1034,7 @@ impl EpisodesView {
                     r if r == rows - 1 => div().w_full().h(height).into_any_element(),
                     1 => {
                         let p = Paleta::get(cx);
+                        let question = self.asking(cx).map(|n| self.question(n, cx));
                         let now = chrono::Utc::now().timestamp();
                         let entry = self.entry(cx);
                         let progress = entry.map_or(0, |e| e.progress);
@@ -959,13 +1044,20 @@ impl EpisodesView {
                             .h(height)
                             .px(rems(1.5))
                             .flex()
-                            .items_end()
-                            .gap_3()
+                            .flex_col()
+                            .justify_between()
                             .pb(rems(0.75))
-                            .child(div().font_family(ROUNDED).font_weight(FontWeight::EXTRA_BOLD).text_size(rems(1.25)).child("Episódios"))
-                            .when(entry.is_some() && behind > 1, |d| {
-                                d.child(div().text_size(rems(0.875)).text_color(p.suave).child(format!("{behind} para ver")))
-                            })
+                            .child(div().children(question))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap_3()
+                                    .child(div().font_family(ROUNDED).font_weight(FontWeight::EXTRA_BOLD).text_size(rems(1.25)).child("Episódios"))
+                                    .when(entry.is_some() && behind > 1, |d| {
+                                        d.child(div().text_size(rems(0.875)).text_color(p.suave).child(format!("{behind} para ver")))
+                                    }),
+                            )
                             .into_any_element()
                     }
                     r => {
@@ -1070,6 +1162,7 @@ impl Render for EpisodesView {
         let (columns, card) = library::grid(panel - 3. * rem, 17. * rem, rem);
         let m = Metrics { panel, card, columns: columns as u32, count, rem };
         let rows = if count == 0 { 2 } else { count.div_ceil(m.columns) as usize + 3 };
+        self.asked = self.asking(cx).is_some();
         let sizes: Rc<Vec<Size<Pixels>>> = Rc::new((0..rows).map(|r| size(px(panel), px(self.row_height(r, rows, m)))).collect());
         if self.open_at && self.ficha.get() > 0. && !matches!(self.account, Account::Loading) {
             self.open_at = false;

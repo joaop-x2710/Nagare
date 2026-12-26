@@ -78,6 +78,15 @@ impl Host {
         self.hwnd
     }
 
+    /// Devolve o teclado à janela do app: escondido, o vídeo continuaria com ele.
+    pub fn focus_parent(&self) {
+        unsafe {
+            if let Ok(parent) = GetParent(self.hwnd) {
+                let _ = SetFocus(Some(parent));
+            }
+        }
+    }
+
     pub fn show(&self, visible: bool) {
         unsafe {
             let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNA } else { SW_HIDE });

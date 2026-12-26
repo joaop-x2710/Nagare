@@ -9,28 +9,35 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
-use gpui::{Bounds, Context, Entity, Pixels, SharedString, Task, WeakEntity, Window, canvas, div, prelude::*, rems};
+use chrono::Local;
+use gpui::{
+    AnyElement, App, Bounds, Context, Entity, FontWeight, ObjectFit, Pixels, SharedString, Task, WeakEntity, Window, canvas, div, img,
+    prelude::*, rems,
+};
 use gpui_component::{
     ActiveTheme as _,
     button::{Button, ButtonVariants as _},
 };
 
 use crate::{
+    anilist::{self, ListEntry},
     app::{Nagare, Shared},
-    cache,
-    db::Db,
+    cache, date,
+    db::{self, Db},
     meta::{Anime, EpKey},
     nyaa::Candidate,
     player::{host::Host, mpv::MpvEvent},
+    session::ask_seen,
     torrent::{Engine, NeedFile, Stats},
     ui::{
-        self,
+        self, art,
         episodes::{EpisodesView, display_order, release_row},
-        shell,
-        theme::Paleta,
+        shape, shell,
+        theme::{self, Paleta},
     },
 };
 
+const ROUNDED: &str = "Rounded Mplus 1c";
 const PT_LANGS: &[&str] = &["por", "pt", "pt-br", "ptb", "pob"];
 const NO_SEEDERS: &str = "Sem seeders agora. Escolha outro release.";
 /// Sem byte novo por esse tempo (0 seeders ou peers que conectam e não mandam nada): só avisa.
@@ -235,6 +242,11 @@ impl PlayerView {
     }
 
     pub fn start(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // a demonstração não tem torrent: abre direto no fim do episódio
+        if self.shared.demo {
+            self.ended = true;
+            return cx.notify();
+        }
         self.chosen = None;
         self.open_release(idx, window, cx);
     }
@@ -374,6 +386,10 @@ impl PlayerView {
         self.stats = stats;
         if ended {
             self.ended = true;
+            self.picking = false;
+            // o mpv fica por cima de tudo: a pergunta só aparece com ele escondido
+            self.host.show(false);
+            self.host.focus_parent();
             // fim de verdade (eof): conta como assistido inteiro
             if let Some((_, dur)) = self.pos {
                 self.pos = Some((dur, dur));
@@ -450,12 +466,144 @@ impl PlayerView {
     }
 
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ended && self.pos.is_some_and(|(pos, dur)| db::watched(pos, dur)) {
+            self.ask_later(cx);
+        }
         self.task = None;
         self.host.show(false);
         self.save_progress(window, cx);
         self.playing = None;
         self.stop_mpv(false, cx);
         let _ = self.root.update(cx, |root, cx| root.close_player(cx));
+    }
+
+    fn ask_later(&self, cx: &mut Context<Self>) {
+        let episode = self.episode;
+        if let Some(e) = &self.episodes {
+            e.update(cx, |e, cx| e.ask_about(episode, cx));
+        }
+    }
+
+    fn known_entry(&self, cx: &App) -> Option<Option<ListEntry>> {
+        match &self.episodes {
+            Some(e) => e.read(cx).known_entry(cx),
+            None => {
+                let session = self.shared.session.read(cx);
+                session.data().is_some().then(|| session.entry(self.anime.id))
+            }
+        }
+    }
+
+    /// Só chamar a partir de um clique da pessoa: escreve na conta dela.
+    fn mark_seen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(before) = self.known_entry(cx) else { return };
+        let (shared, anime) = (self.shared.clone(), self.anime.clone());
+        let change = anilist::mark(before, self.episode, anime.episodes);
+        self.shared.session.update(cx, |s, cx| s.save(&shared, anime, before, change, window, cx));
+        // se não salvar, a página do anime pergunta de novo
+        self.ask_later(cx);
+    }
+
+    fn finished(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = Paleta::get(cx);
+        let now = chrono::Utc::now().timestamp();
+        let (n, next) = (self.episode, self.episode + 1);
+        let entry = self.known_entry(cx);
+        let ask = self.anime.id > 0 && ask_seen(entry, n);
+        let progress = entry.flatten().map_or(0, |e| e.progress);
+        let has_next = self.episodes.is_some() && next <= self.anime.aired(progress, now);
+        let after = self
+            .anime
+            .next_airing
+            .filter(|a| a.episode == next && a.airing_at > now)
+            .and_then(|a| date::date_time(a.airing_at, chrono::Datelike::year(&Local::now()), &Local));
+        let subtitle = match after {
+            _ if has_next => self.anime.title.clone(),
+            Some(when) => format!("{}. O episódio {next} sai {when}.", self.anime.title),
+            None if self.anime.episodes == Some(n) => format!("{}. Este foi o último episódio.", self.anime.title),
+            None => self.anime.title.clone(),
+        };
+        let tall = |b: Button| b.h(rems(2.75)).px(rems(1.375));
+        let mut actions = Vec::new();
+        if ask && has_next {
+            let follow = shape::primary("marcar-ver", cx).label(format!("Marcar e ver o {next}")).on_click(cx.listener(|this, _, window, cx| {
+                this.mark_seen(window, cx);
+                this.next_episode(window, cx);
+            }));
+            actions.push(tall(follow));
+        }
+        if ask {
+            let only = if has_next { shape::button("so-marcar", cx).label("Só marcar") } else { shape::primary("so-marcar", cx).label("Marcar como visto") };
+            actions.push(tall(only.on_click(cx.listener(|this, _, window, cx| {
+                this.mark_seen(window, cx);
+                this.back(window, cx);
+            }))));
+        } else if has_next {
+            let follow = shape::primary("ver-proximo", cx).label(format!("Ver o {next}"));
+            actions.push(tall(follow.on_click(cx.listener(|this, _, window, cx| this.next_episode(window, cx)))));
+        }
+        let leave = shape::ghost("agora-nao", cx).label(if ask { "Agora não" } else { "Voltar" });
+        actions.push(tall(leave.on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))));
+
+        let title = if ask { format!("Marcar o episódio {n} como visto?") } else { format!("Episódio {n} terminado") };
+        let text = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .max_w(rems(if has_next { 28. } else { 30. }))
+            .flex()
+            .flex_col()
+            .child(div().font_family(ROUNDED).font_weight(FontWeight::EXTRA_BOLD).text_size(rems(1.75)).line_height(rems(2.)).child(title))
+            .child(div().mt_2().mb(rems(1.5)).text_color(p.suave).child(subtitle))
+            .child(div().flex().flex_wrap().gap_2().children(actions));
+
+        let preview = has_next.then(|| {
+            let (image, name) = self.episodes.as_ref().map(|e| e.read(cx).episode_art(next)).unwrap_or_default();
+            let color = theme::tinta(self.anime.color.as_deref());
+            let url = image.unwrap_or_default();
+            let picture = art::picture(&self.shared.art, &url, color, rems(24.), rems(13.5), rems(0.875), window, cx);
+            shell::item("seguinte", rems(0.875), cx)
+                .relative()
+                .flex_none()
+                .w(rems(24.25))
+                .on_click(cx.listener(|this, _, window, cx| this.next_episode(window, cx)))
+                .child(picture)
+                .child(div().mt(rems(0.625)).font_weight(FontWeight::SEMIBOLD).child(format!("Episódio {next}")))
+                .children(name.map(|t| div().text_size(rems(0.875)).text_color(p.suave).child(t)))
+        });
+
+        let rem = f32::from(window.rem_size());
+        let view = window.viewport_size();
+        let request = art::Request {
+            url: self.anime.cover_medium.clone(),
+            kind: art::Kind::Backdrop(art::Blur { radius: 112., saturation: 1.4, brightness: 0.4 }),
+            width: f32::from(view.width),
+            height: f32::from(view.height) - 3.5 * rem,
+            radius: 0.,
+        };
+        let backdrop = self.shared.art.update(cx, |art, cx| art.get(request, window, cx));
+        let card = shape::surface(rems(1.25), p.cartao, p.contorno, None)
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(rems(2.))
+            .p(rems(1.5))
+            .pl(rems(2.))
+            .max_w_full()
+            .child(text.w(rems(28.)))
+            .children(preview);
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(rems(2.))
+            .bg(p.painel)
+            .children(backdrop.map(|image| img(image).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)))
+            .child(card)
+            .into_any_element()
     }
 
     fn next_episode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -491,8 +639,9 @@ impl PlayerView {
 
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ended = self.ended && !self.picking && self.choices.is_none();
+        let finished = ended.then(|| self.finished(window, cx));
         let t = cx.theme();
-        let has_next = self.ended && self.episodes.is_some() && self.episode < self.anime.available();
         // o que é clicável precisa de `occlude` pra não arrastar a janela
         let over_drag = |b: Button| div().occlude().child(b);
         let fullscreen = window.is_fullscreen();
@@ -510,19 +659,16 @@ impl Render for PlayerView {
             .child(div().flex_1().min_w_0().text_ellipsis().child(self.title()))
             .children(self.status.clone().map(|s| div().text_sm().text_color(t.warning).child(s)))
             .child(div().text_sm().text_color(t.muted_foreground).child(self.info()))
-            .when(self.releases.len() > 1 || !self.other_seasons.is_empty() || self.status.is_some() || self.choices.is_some(), |d| {
+            .when(!self.ended && (self.releases.len() > 1 || !self.other_seasons.is_empty() || self.status.is_some() || self.choices.is_some()), |d| {
                 d.child(over_drag(Button::new("trocar").ghost().label("Trocar release").on_click(cx.listener(|this, _, _, cx| {
                     let p = !this.picking;
                     this.set_picking(p, cx);
                 }))))
             })
-            .when(has_next, |d| {
-                d.child(over_drag(Button::new("proximo").primary().label("Próximo episódio").on_click(
-                    cx.listener(|this, _, window, cx| this.next_episode(window, cx)),
-                )))
-            })
             .when(!fullscreen, |d| d.child(shell::window_buttons(window, cx)));
-        let body = if self.picking {
+        let body = if let Some(finished) = finished {
+            finished
+        } else if self.picking {
             let rows = display_order(&self.releases).into_iter().map(|i| {
                 div()
                     .id(("release", i))
@@ -598,7 +744,7 @@ impl Render for PlayerView {
                 )
                 .into_any_element()
         };
-        let video = !self.picking && self.choices.is_none();
+        let video = !self.ended && !self.picking && self.choices.is_none();
         div().size_full().flex().flex_col().when(!(video && fullscreen), |d| d.child(bar)).child(body)
     }
 }

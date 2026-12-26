@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Db(Mutex<Connection>);
 
-fn watched(pos: f64, dur: f64) -> bool {
+pub fn watched(pos: f64, dur: f64) -> bool {
     dur > 0.0 && pos / dur >= 0.85
 }
 
@@ -173,6 +173,17 @@ impl Db {
         stmt.query_map([anilist_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))).map(|rows| rows.flatten().collect()).unwrap_or_default()
     }
 
+    /// (pos, dur, quando) por (anime, episódio), do banco inteiro. Vale o release tocado por último.
+    pub fn all_positions(&self) -> HashMap<(i64, u32), (f64, f64, i64)> {
+        let conn = self.0.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT anilist_id, episode, pos, dur, last_played FROM progress ORDER BY last_played") else {
+            return HashMap::new();
+        };
+        stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?, r.get(4)?))))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
     /// Episódios assistidos do anime, pra marca na lista (qualquer release do episódio conta).
     pub fn watched_episodes(&self, anilist_id: i64) -> Vec<u32> {
         let conn = self.0.lock().unwrap();
@@ -294,6 +305,7 @@ mod tests {
         assert!(db.watched_episodes(9).is_empty());
         assert!(db.positions(9).is_empty());
         assert!(db.positions(7).contains_key(&1));
+        assert_eq!(db.all_positions()[&(8, 4)].0, 99.0);
     }
 
     #[test]
