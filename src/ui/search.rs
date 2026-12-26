@@ -40,6 +40,11 @@ impl SearchView {
         self.input.update(cx, |i, cx| i.focus(window, cx));
     }
 
+    pub fn set_query(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| i.set_value(q.clone(), window, cx));
+        self.search(q, window, cx);
+    }
+
     fn search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
         if q.is_empty() {
             self.pending = None;

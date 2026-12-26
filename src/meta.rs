@@ -3,7 +3,6 @@ use serde::Deserialize;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]
-#[allow(dead_code)] // a parte 2 lê os campos da ficha e dos filtros
 pub struct Anime {
     pub id: i64,
     /// Título pra mostrar: inglês, ou romaji se não houver.
@@ -62,6 +61,15 @@ impl Anime {
             (Some(n), _) => n.episode.saturating_sub(1),
             (None, _) if self.upcoming => 0,
             (None, e) => e.unwrap_or(0),
+        }
+    }
+
+    pub fn aired(&self, progress: u32, now: i64) -> u32 {
+        match self.next_airing {
+            _ if self.upcoming => 0,
+            Some(n) if n.airing_at <= now => n.episode,
+            Some(n) => n.episode.saturating_sub(1),
+            None => self.episodes.unwrap_or(progress),
         }
     }
 }
@@ -202,6 +210,7 @@ struct EpisodeInfo {
     absolute: Option<u32>,
     #[serde(rename = "airDateUtc")]
     air_date: Option<String>,
+    image: Option<String>,
 }
 
 /// Identidade de um episódio no TVDB: temporada, número na temporada e número absoluto.
@@ -240,6 +249,11 @@ pub fn parse_episode_dates(json: &str) -> Result<HashMap<u32, String>> {
         .collect())
 }
 
+pub fn parse_episode_images(json: &str) -> Result<HashMap<u32, String>> {
+    let m: Mappings = serde_json::from_str(json).context("resposta do ani.zip inválida")?;
+    Ok(m.episodes.into_iter().filter_map(|(n, e)| Some((n.parse().ok()?, e.image?))).collect())
+}
+
 /// O que o ani.zip sabe dos episódios de um anime.
 #[derive(Default)]
 pub struct EpisodeData {
@@ -247,9 +261,10 @@ pub struct EpisodeData {
     pub keys: HashMap<u32, EpKey>,
     /// `airDateUtc` como veio.
     pub dates: HashMap<u32, String>,
+    pub images: HashMap<u32, String>,
 }
 
-/// Sem o ani.zip o app volta a decidir pelo título do release, e título e data são enfeite: qualquer erro vira mapa vazio.
+/// Sem o ani.zip o app volta a decidir pelo título do release, e título, data e imagem são enfeite: qualquer erro vira mapa vazio.
 pub async fn episode_data(http: &reqwest::Client, anilist_id: i64) -> EpisodeData {
     let url = format!("https://api.ani.zip/mappings?anilist_id={anilist_id}");
     let text = async { http.get(url).send().await?.error_for_status()?.text().await }.await;
@@ -258,6 +273,7 @@ pub async fn episode_data(http: &reqwest::Client, anilist_id: i64) -> EpisodeDat
         titles: parse_episode_titles(&text).unwrap_or_default(),
         keys: parse_episode_keys(&text).unwrap_or_default(),
         dates: parse_episode_dates(&text).unwrap_or_default(),
+        images: parse_episode_images(&text).unwrap_or_default(),
     }
 }
 
@@ -296,6 +312,17 @@ mod tests {
         assert_eq!(a(Some(26), ep8).available(), 7);
         assert_eq!(a(None, None).available(), 0);
         assert_eq!(Anime { upcoming: true, ..a(Some(12), None) }.available(), 0);
+    }
+
+    #[test]
+    fn proximo_episodio_disponivel() {
+        let a = Anime { episodes: Some(12), next_airing: Some(Airing { episode: 8, airing_at: 100 }), ..Default::default() };
+        assert_eq!((a.aired(0, 99), a.aired(0, 100)), (7, 8));
+        assert_eq!(Anime { upcoming: true, ..a.clone() }.aired(0, 200), 0);
+        assert_eq!(Anime { next_airing: None, ..a.clone() }.aired(3, 0), 12);
+        assert_eq!(Anime::default().aired(5, 0), 5);
+        let json = r#"{"episodes":{"1":{"image":"u1"},"2":{"image":null},"3":{}}}"#;
+        assert_eq!(parse_episode_images(json).unwrap(), HashMap::from([(1, "u1".to_string())]));
     }
 
     #[test]

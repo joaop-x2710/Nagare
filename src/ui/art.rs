@@ -28,7 +28,6 @@ pub struct Blur {
 }
 
 impl Blur {
-    #[allow(dead_code)] // partes 2 e 3: ficha e destaque
     pub fn backdrop(fundo: Fundo) -> Blur {
         match fundo {
             Fundo::Escuro => Blur { radius: 64., saturation: 1.5, brightness: 0.43 },
@@ -42,7 +41,6 @@ impl Blur {
 #[derive(Debug)]
 pub enum Kind {
     Cover,
-    #[allow(dead_code)] // partes 2 e 3
     Backdrop(Blur),
     #[allow(dead_code)] // parte 3
     Highlight { scene: String, blur: Blur },

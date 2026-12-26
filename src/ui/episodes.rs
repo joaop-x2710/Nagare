@@ -1,12 +1,24 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    rc::Rc,
+    time::Duration,
+};
 
-use chrono::{Datelike as _, Local};
-use gpui::{AnyElement, Context, Entity, ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, rgba};
+use chrono::{Local, TimeZone};
+use gpui::{
+    AnyElement, Context, Div, Entity, FontWeight, Hsla, PathBuilder, Pixels, SharedString, Size, Subscription, Task,
+    WeakEntity, Window, canvas, div, img, point, prelude::*, px, rems, rgba, size, transparent_black, white,
+};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _,
+    button::Button,
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::DropdownMenu as _,
+    scroll::Scrollbar,
+    tooltip::Tooltip,
+    v_virtual_list, VirtualListScrollHandle,
 };
 
 use crate::{
@@ -17,8 +29,17 @@ use crate::{
     nyaa::{self, Candidate},
     release,
     session::{Saved, Session},
-    ui::{self, account, library},
+    ui::{
+        self, account, art,
+        filters::format_label,
+        icon, library, progress_bar, shape,
+        shell::item,
+        theme::{self, Paleta},
+    },
 };
+
+const ROUNDED: &str = "Rounded Mplus 1c";
+const LONG: u32 = 60;
 
 /// A entrada da pessoa para este anime no AniList.
 enum Account {
@@ -46,12 +67,42 @@ fn ep_button(episode: u32, progress: u32) -> Option<EpButton> {
     }
 }
 
+fn resume(pos: f64, dur: f64) -> Option<(f32, u32)> {
+    let ratio = pos / dur;
+    (pos > 0. && dur > 0. && ratio < 0.85).then(|| (ratio as f32, ((dur - pos) / 60.).ceil() as u32))
+}
+
+fn card_count(a: &Anime, aired: u32, now: i64) -> u32 {
+    a.next_airing.filter(|n| n.airing_at > now).map_or(aired, |n| aired.max(n.episode))
+}
+
+fn waiting<Tz: TimeZone>(a: &Anime, aired: u32, now: i64, year: i32, tz: &Tz) -> String {
+    if a.upcoming {
+        return "Ainda não estreou".into();
+    }
+    let next = a.next_airing.filter(|n| n.airing_at > now);
+    match next.and_then(|n| Some((n.episode, date::date_time(n.airing_at, year, tz)?))) {
+        Some((episode, when)) => format!("Você está em dia. O {episode} sai {when}"),
+        None if aired > 0 => "Você viu tudo".into(),
+        None => "Sem episódios ainda".into(),
+    }
+}
+
 /// Nenhum grupo liberado tem o episódio: o usuário escolhe um dos outros, ou nada baixa.
 struct Fora {
     episode: u32,
     others: Vec<Candidate>,
     other_seasons: Vec<Candidate>,
     selected: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Metrics {
+    panel: f32,
+    card: f32,
+    columns: u32,
+    count: u32,
+    rem: f32,
 }
 
 pub struct EpisodesView {
@@ -61,17 +112,25 @@ pub struct EpisodesView {
     titles: HashMap<u32, String>,
     keys: HashMap<u32, EpKey>,
     dates: HashMap<u32, String>,
+    images: HashMap<u32, String>,
+    positions: HashMap<u32, (f64, f64)>,
     /// O progresso daqui conta como assistido na tela, sem ir pro banco.
     account: Account,
+    synopsis: Option<SharedString>,
+    notes: Option<SharedString>,
+    expanded: bool,
+    spoilers: bool,
     score_input: Entity<InputState>,
     /// A geração da conta quando a entrada foi pedida: entrou ou saiu, pede de novo.
     generation: u64,
     fetch: Option<Task<()>>,
-    scroll: ScrollHandle,
+    scroll: VirtualListScrollHandle,
+    /// Altura da ficha no último desenho: a lista virtual precisa dela antes de desenhar.
+    ficha: Rc<Cell<f32>>,
+    open_at: bool,
     _subs: [Subscription; 3],
     watched: HashSet<u32>,
     busy: Option<u32>,
-    status: Option<SharedString>,
     fora: Option<Fora>,
     task: Option<Task<()>>,
 }
@@ -91,17 +150,22 @@ impl EpisodesView {
             let _ = this.update(cx, |this, cx| {
                 this.titles = data.titles;
                 this.keys = data.keys;
+                this.images = data.images;
                 this.dates = data.dates.into_iter().filter_map(|(n, d)| Some((n, date::air_date(&d, &Local)?))).collect();
                 cx.notify();
             });
         })
         .detach();
         let watched = shared.db.watched_episodes(anime.id).into_iter().collect();
-        let score_input = cx.new(|cx| InputState::new(window, cx).placeholder("Nota"));
+        let positions = shared.db.positions(anime.id);
+        let notes = shared.session.read(cx).data().and_then(|d| d.entries.iter().find(|e| e.anime.id == id)?.notes.clone());
+        let score_input = cx.new(|cx| InputState::new(window, cx).placeholder("0 a 10"));
         let _subs = [
             cx.subscribe_in(&score_input, window, |this, _, ev, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.save_score(window, cx);
+                match ev {
+                    InputEvent::PressEnter { .. } => this.save_score(window, cx),
+                    InputEvent::Change => cx.notify(),
+                    _ => {}
                 }
             }),
             cx.subscribe_in(&shared.session, window, |this, _: &Entity<Session>, saved: &Saved, window, cx| {
@@ -130,15 +194,22 @@ impl EpisodesView {
             titles: HashMap::new(),
             keys: HashMap::new(),
             dates: HashMap::new(),
+            images: HashMap::new(),
+            positions,
             account: Account::Loading,
+            synopsis: None,
+            notes: notes.map(Into::into),
+            expanded: false,
+            spoilers: false,
             score_input,
             generation: 0,
             fetch: None,
-            scroll: ScrollHandle::new(),
+            scroll: VirtualListScrollHandle::new(),
+            ficha: Rc::default(),
+            open_at: true,
             _subs,
             watched,
             busy: None,
-            status: None,
             fora: None,
             task: None,
         };
@@ -147,25 +218,48 @@ impl EpisodesView {
     }
 
     fn load_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.account = Account::Loading;
         let (shared, id) = (self.shared.clone(), self.anime.id);
         self.generation = shared.session.read(cx).generation;
-        let Some(read) = account::read_token(shared.demo, cx) else {
-            let entry = shared.session.read(cx).entry(id);
-            return self.show_entry(entry, window, cx);
-        };
+        let read = account::read_token(shared.demo, cx);
+        match read {
+            Some(_) => self.account = Account::Loading,
+            None => {
+                let entry = shared.session.read(cx).entry(id);
+                self.show_entry(entry, window, cx);
+            }
+        }
         self.fetch = Some(cx.spawn_in(window, async move |this, cx| {
-            let fetched = match read.await {
-                Ok(Some(token)) => {
-                    let http = shared.http.clone();
-                    shared.net(async move { anilist::entry(&http, &token, id).await }).await
+            let token = match read {
+                Some(read) => read.await,
+                None => {
+                    // a demonstração guarda 2,5 s entre pedidos ao AniList
+                    cx.background_executor().timer(Duration::from_millis(2500)).await;
+                    Ok(None)
                 }
-                Ok(None) => Err(AuthError::Invalid),
+            };
+            let signed = matches!(token, Ok(Some(_)));
+            let fetched = match token {
+                Ok(token) => {
+                    let http = shared.http.clone();
+                    shared.net(async move { anilist::page(&http, token.as_ref(), id).await }).await
+                }
                 Err(e) => Err(e),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 match fetched {
-                    Ok(entry) => this.show_entry(entry, window, cx),
+                    Ok(page) => {
+                        if let Some(anime) = page.anime {
+                            this.anime = anime;
+                        }
+                        this.synopsis = page.synopsis.map(Into::into);
+                        if signed {
+                            this.notes = page.notes.map(Into::into);
+                            this.show_entry(page.entry, window, cx);
+                        } else if !shared.demo {
+                            this.account = Account::SignedOut;
+                        }
+                    }
+                    Err(_) if shared.demo => {}
                     Err(AuthError::Invalid) => this.account = Account::SignedOut,
                     Err(AuthError::Other(msg)) => this.account = Account::Failed(msg.into()),
                 }
@@ -219,72 +313,18 @@ impl EpisodesView {
         self.shared.session.update(cx, |s, cx| s.save(&shared, anime, before, change, window, cx));
     }
 
-    fn render_account(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let muted_fg = cx.theme().muted_foreground;
-        let row = div().flex().items_center().gap_3();
-        let entry = match &self.account {
-            Account::Loading | Account::SignedOut => return None,
-            Account::Failed(msg) => {
-                let retry = Button::new("entrada-tentar").ghost().small().label("Tentar de novo");
-                return Some(
-                    row.text_sm()
-                        .text_color(muted_fg)
-                        .child(msg.clone())
-                        .child(retry.on_click(cx.listener(|this, _, window, cx| this.load_entry(window, cx))))
-                        .into_any_element(),
-                );
-            }
-            Account::Ready(entry) => *entry,
-        };
-        let current = entry.map(|e| e.status);
-        let saving = self.shared.session.read(cx).saving;
-        let button = Button::new("status").small().label(current.map_or("Adicionar à lista", Status::label)).dropdown_caret(true);
-        // O menu abre pelo invólucro mesmo com o botão desabilitado: enquanto salva, fica sem menu.
-        let status = if saving {
-            button.disabled(true).into_any_element()
-        } else {
-            let view = cx.weak_entity();
-            button
-                .dropdown_menu(move |menu, _, _| {
-                    Status::ALL.into_iter().fold(menu, |menu, status| {
-                        let view = view.clone();
-                        menu.item(PopupMenuItem::new(status.label()).checked(current == Some(status)).on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |this, cx| this.set_status(status, window, cx));
-                        }))
-                    })
-                })
-                .into_any_element()
-        };
-        Some(
-            row.child(status)
-                .when_some(entry, |row, e| {
-                    row.child(div().text_sm().text_color(muted_fg).child(library::progress_label(e.progress, self.anime.episodes)))
-                        .child(div().w(px(70.)).child(Input::new(&self.score_input).small().disabled(saving)))
-                        .child(
-                            Button::new("salvar-nota")
-                                .small()
-                                .label("Salvar nota")
-                                .disabled(saving)
-                                .on_click(cx.listener(|this, _, window, cx| this.save_score(window, cx))),
-                        )
-                })
-                .into_any_element(),
-        )
-    }
-
     pub fn refresh_watched(&mut self, cx: &mut Context<Self>) {
         self.watched = self.shared.db.watched_episodes(self.anime.id).into_iter().collect();
+        self.positions = self.shared.db.positions(self.anime.id);
         cx.notify();
     }
 
     /// Busca o episódio no Nyaa e toca o melhor release liberado; sem liberado, abre o diálogo.
     pub fn play(&mut self, episode: u32, window: &mut Window, cx: &mut Context<Self>) {
         if self.shared.demo {
-            self.status = Some("Modo de demonstração: sem torrent.".into());
-            return cx.notify();
+            return ui::toast("Modo de demonstração: sem torrent.", window, cx);
         }
         self.busy = Some(episode);
-        self.status = None;
         let (http, groups, queries) = (self.shared.http.clone(), self.shared.db.groups(), queries(&self.anime, episode));
         let ids = ids(&self.anime);
         let target = self.keys.get(&episode).copied();
@@ -311,7 +351,7 @@ impl EpisodesView {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 match picked {
-                    Err(_) => this.status = Some("Não consegui falar com o Nyaa. Tenta de novo em instantes.".into()),
+                    Err(_) => ui::toast("Não consegui falar com o Nyaa. Tenta de novo em instantes.", window, cx),
                     Ok((p, _)) if !p.allowed.is_empty() => {
                         let mut all = p.allowed;
                         all.extend(p.others);
@@ -323,7 +363,7 @@ impl EpisodesView {
                         this.open_player(episode, p.others, p.other_seasons, 0, true, window, cx);
                     }
                     Ok((p, _)) if p.others.is_empty() => {
-                        this.status = Some(format!("O Nyaa não tem o episódio {episode} ainda.").into())
+                        ui::toast(format!("O Nyaa não tem o episódio {episode} ainda."), window, cx)
                     }
                     Ok((p, _)) => {
                         this.fora = Some(Fora { episode, others: p.others, other_seasons: p.other_seasons, selected: 0 });
@@ -418,128 +458,555 @@ pub fn release_row(c: &Candidate, selected: bool, cx: &gpui::App) -> gpui::Div {
     let t = cx.theme();
     div()
         .flex()
+        .items_center()
         .gap_3()
         .px_3()
         .py_2()
         .rounded_md()
+        .whitespace_nowrap()
         .when(selected, |d| d.bg(t.accent))
-        .child(div().w(px(150.)).flex_shrink_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.release.group.clone().unwrap_or_else(|| "sem grupo".into())))
+        .child(div().w(rems(8.5)).flex_shrink_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.release.group.clone().unwrap_or_else(|| "sem grupo".into())))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
+                .items_center()
                 .gap_2()
                 .overflow_hidden()
                 .children(badge(&c.release).map(|b| div().flex_shrink_0().text_xs().child(b)))
                 .child(div().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.muted_foreground).child(if c.release.batch { format!("{} (batch)", c.release.title) } else { c.release.title.clone() })),
         )
-        .child(div().w(px(60.)).flex_shrink_0().child(c.release.resolution.map_or("?".into(), |r| format!("{r}p"))))
-        .child(div().w(px(100.)).flex_shrink_0().child(format!("{} seeders", c.item.seeders)))
-        .child(div().w(px(80.)).flex_shrink_0().child(c.item.size.clone()))
-        .child(div().w(px(80.)).flex_shrink_0().text_color(t.success).child(if c.item.trusted { "Confiável" } else { "" }))
+        .child(div().w(rems(3.5)).flex_shrink_0().child(c.release.resolution.map_or("?".into(), |r| format!("{r}p"))))
+        .child(div().w(rems(6.75)).flex_shrink_0().child(format!("{} seeders", c.item.seeders)))
+        .child(div().w(rems(4.5)).flex_shrink_0().child(c.item.size.clone()))
+        .child(div().w(rems(4.75)).flex_shrink_0().text_color(t.success).child(if c.item.trusted { "Confiável" } else { "" }))
 }
 
-impl Render for EpisodesView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme();
-        let (muted_fg, border) = (t.muted_foreground, t.border);
-        // `None` enquanto não se sabe o progresso: sem botões de marcar.
-        let known = match self.account {
-            Account::Ready(entry) => Some(entry.map_or(0, |e| e.progress)),
-            _ => None,
-        };
-        let progress = known.unwrap_or(0);
-        let saving = self.shared.session.read(cx).saving;
-        let rows = (1..=self.anime.available()).map(|ep| {
-            let title = self.titles.get(&ep).cloned().unwrap_or_default();
-            let busy = self.busy == Some(ep);
-            div()
-                .id(("ep", ep))
-                .flex()
-                .items_center()
-                .gap_4()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(border)
-                .cursor_pointer()
-                .hover(|d| d.bg(rgba(0xffffff0d)))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.busy.is_none() {
-                        this.play(ep, window, cx);
-                    }
-                }))
-                .child(div().w(px(40.)).text_color(muted_fg).child(format!("{ep:02}")))
-                .child(div().flex_1().min_w_0().text_ellipsis().child(title))
-                .child(div().w(px(90.)).flex_shrink_0().text_sm().text_color(muted_fg).children(self.dates.get(&ep).cloned()))
-                .child(div().w(px(100.)).flex_shrink_0().text_sm().text_color(muted_fg).child(if busy {
-                    "Procurando..."
-                } else if ep <= progress || self.watched.contains(&ep) {
-                    "Assistido"
-                } else {
-                    ""
-                }))
-                .children(known.map(|progress| {
-                    let button = ep_button(ep, progress).map(|kind| {
-                        Button::new(("marcar", ep))
-                            .ghost()
-                            .xsmall()
-                            .label(match kind {
-                                EpButton::Mark => "Marcar como visto",
-                                EpButton::MarkUpTo => "Marcar até aqui",
-                                EpButton::Unmark => "Desmarcar",
-                            })
-                            .disabled(saving)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.click_episode(ep, window, cx)
-                            }))
-                    });
-                    div().w(px(150.)).flex_shrink_0().flex().justify_end().children(button)
-                }))
-        });
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_4()
-            .child(div().text_xl().child(self.anime.title.clone()));
-        let next = self.anime.next_airing.and_then(|a| {
-            let when = date::date_time(a.airing_at, Local::now().year(), &Local)?;
-            Some(format!("Episódio {} sai {when}", a.episode))
-        });
-        let next = next.or_else(|| self.anime.upcoming.then(|| "Ainda não estreou.".to_string()));
-        div()
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .p_6()
-            .child(header)
-            .children(self.render_account(cx))
-            .children(next.map(|n| div().text_sm().text_color(muted_fg).child(n)))
-            .children(self.status.clone().map(|s| div().text_color(muted_fg).child(s)))
-            .child(div().id("episodios").flex_1().overflow_y_scroll().track_scroll(&self.scroll).children(rows))
-            .children(self.fora.as_ref().map(|f| self.render_fora(f, cx)))
-    }
+/// Triângulo cheio: o Lucide só traz o contorno.
+fn play_triangle(side: f32, color: Hsla) -> Div {
+    let paint = canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let at = |x: f32, y: f32| b.origin + point(b.size.width * x, b.size.height * y);
+            let mut path = PathBuilder::fill();
+            path.move_to(at(0.2, 0.08));
+            path.line_to(at(0.92, 0.5));
+            path.line_to(at(0.2, 0.92));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+        },
+    );
+    div().flex_shrink_0().size(rems(side)).child(paint.size_full())
+}
+
+fn heading(text: &'static str) -> Div {
+    div().mb_2().text_size(rems(0.875)).font_weight(FontWeight::SEMIBOLD).text_color(white().opacity(0.72)).child(text)
 }
 
 impl EpisodesView {
-    fn render_fora(&self, f: &Fora, cx: &Context<Self>) -> impl IntoElement {
-        let t = cx.theme();
-        let group = f.others[f.selected].release.group.clone();
-        let rows = display_order(&f.others).into_iter().map(|i| {
-            div()
-                .id(("fora", i))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(f) = this.fora.as_mut() {
-                        f.selected = i;
-                    }
+    fn entry(&self, cx: &Context<Self>) -> Option<ListEntry> {
+        match self.account {
+            Account::Ready(entry) => entry,
+            Account::SignedOut => None,
+            _ => self.shared.session.read(cx).entry(self.anime.id),
+        }
+    }
+
+    fn actions(&self, cx: &mut Context<Self>) -> Div {
+        let p = Paleta::get(cx);
+        let now = chrono::Utc::now().timestamp();
+        let entry = self.entry(cx);
+        let progress = entry.map_or(0, |e| e.progress);
+        let aired = self.anime.aired(progress, now);
+        let next = progress + 1;
+        let row = div().flex().flex_wrap().items_center().gap_2().mt(rems(1.5));
+        let tall = |b: Button| b.h(rems(2.75)).px(rems(1.375));
+        let row = if next <= aired {
+            let paused = self.positions.get(&next).is_some_and(|&(pos, dur)| resume(pos, dur).is_some());
+            let label = if self.busy.is_some() {
+                "Procurando...".to_string()
+            } else {
+                format!("{} episódio {next}", if paused { "Continuar" } else { "Assistir" })
+            };
+            let button = tall(shape::primary("assistir", cx)).child(play_triangle(0.875, p.escuro)).child(label);
+            row.child(button.on_click(cx.listener(move |this, _, window, cx| {
+                if this.busy.is_none() {
+                    this.play(next, window, cx);
+                }
+            })))
+        } else {
+            let text = waiting(&self.anime, aired, now, chrono::Datelike::year(&Local::now()), &Local);
+            row.child(div().mr(rems(0.75)).font_weight(FontWeight::SEMIBOLD).child(text))
+        };
+        let entry = match &self.account {
+            Account::Loading | Account::SignedOut => return row,
+            Account::Failed(msg) => {
+                let retry = shape::ghost("entrada-tentar", cx).label("Tentar de novo");
+                return row
+                    .child(div().text_color(p.suave).child(msg.clone()))
+                    .child(retry.on_click(cx.listener(|this, _, window, cx| this.load_entry(window, cx))));
+            }
+            Account::Ready(entry) => *entry,
+        };
+        let current = entry.map(|e| e.status);
+        let saving = self.shared.session.read(cx).saving;
+        let mut label = current.map_or("Adicionar à lista", Status::label).to_string();
+        if let (Some(e), Some(total)) = (entry, self.anime.episodes)
+            && e.progress > 0
+        {
+            label = format!("{label}, {} de {total}", e.progress);
+        }
+        let button = tall(shape::button("status", cx)).label(label).child(icon("chevron-down").size(rems(1.)));
+        // O menu abre pelo invólucro mesmo com o botão desabilitado: enquanto salva, fica sem menu.
+        let status = if saving {
+            button.disabled(true).into_any_element()
+        } else {
+            let view = cx.weak_entity();
+            button
+                .dropdown_menu(move |menu, window, _| {
+                    Status::ALL.into_iter().fold(library::menu_shape(menu, window), |menu, status| {
+                        let view = view.clone();
+                        menu.item(library::menu_item(status.label().into(), None).checked(current == Some(status)).on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.set_status(status, window, cx));
+                        }))
+                    })
+                })
+                .into_any_element()
+        };
+        row.child(status).when_some(entry, |row, e| {
+            let typed = anilist::parse_score(&self.score_input.read(cx).value());
+            let changed = typed != Some(anilist::raw_score(e.score));
+            row.child(
+                div()
+                    .h(rems(2.75))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .pl(rems(1.25))
+                    .pr(rems(0.5))
+                    .rounded(px(999.))
+                    .bg(white().opacity(0.1))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Sua nota")
+                    .child(div().w(rems(4.)).font_weight(FontWeight::BOLD).child(Input::new(&self.score_input).appearance(false).text_size(rems(1.)).disabled(saving))),
+            )
+            .when(changed, |row| {
+                row.child(
+                    tall(shape::ghost("salvar-nota", cx))
+                        .label("Salvar nota")
+                        .disabled(saving)
+                        .on_click(cx.listener(|this, _, window, cx| this.save_score(window, cx))),
+                )
+            })
+        })
+    }
+
+    fn info(&self, title_size: f32, cx: &mut Context<Self>) -> Div {
+        let a = &self.anime;
+        let mut facts = Vec::new();
+        if let Some(format) = a.format.as_deref().map(format_label) {
+            facts.push(a.start.and_then(|d| d.year).map_or(format.to_string(), |y| format!("{format} de {y}")));
+        }
+        if let Some(total) = a.episodes {
+            let noun = if total > 1 { "episódios" } else { "episódio" };
+            let each = a.duration.map(|m| format!(" de {m} min")).unwrap_or_default();
+            facts.push(format!("{total} {noun}{each}"));
+        }
+        facts.extend(a.studio.clone());
+        let synopsis = self.synopsis.clone().map(|text| {
+            let shown: SharedString = if self.expanded { text } else { text.replace('\n', " ").into() };
+            item("sinopse", rems(0.5), cx)
+                .max_w(rems(46.))
+                .line_height(rems(1.5))
+                .text_color(white().opacity(0.85))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.expanded = !this.expanded;
                     cx.notify();
                 }))
-                .child(release_row(&f.others[i], i == f.selected, cx))
+                .child(div().when(!self.expanded, |d| d.line_clamp(4).text_ellipsis()).child(shown))
+        });
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .font_family(ROUNDED)
+                    .font_weight(FontWeight::EXTRA_BOLD)
+                    .text_size(rems(title_size))
+                    .line_height(rems(title_size * 1.15))
+                    .child(a.title.clone()),
+            )
+            .when(a.title != a.romaji, |d| d.child(div().mt_1().text_color(white().opacity(0.72)).child(a.romaji.clone())))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(rems(1.25))
+                    .gap_y_1()
+                    .my(rems(0.875))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .children(facts.into_iter().map(|f| div().child(f))),
+            )
+            .children(synopsis)
+            .child(self.actions(cx))
+    }
+
+    fn comment(&self) -> Option<Div> {
+        let notes = self.notes.clone()?;
+        Some(div().child(heading("Seu comentário")).child(div().font_weight(FontWeight::SEMIBOLD).line_height(rems(1.45)).child(notes)))
+    }
+
+    fn tags(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let a = &self.anime;
+        let genres = a.genres.iter().map(|g| (g.clone(), true));
+        let open = a.tags.iter().filter(|t| !t.spoiler).take(7).map(|t| (t.name.clone(), false));
+        let spoilers: Vec<String> = a.tags.iter().filter(|t| t.spoiler).map(|t| t.name.clone()).collect();
+        let hidden = spoilers.len();
+        let shown = spoilers.into_iter().filter(|_| self.spoilers).map(|name| (name, false));
+        let all: Vec<(String, bool)> = genres.chain(open).chain(shown).collect();
+        if all.is_empty() && hidden == 0 {
+            return None;
+        }
+        let tag = |index: usize, filled: bool| {
+            item(("tag", index), rems(99.), cx)
+                .min_h(rems(2.25))
+                .px(rems(0.875))
+                .flex()
+                .items_center()
+                .border_1()
+                .text_size(rems(0.9375))
+                .font_weight(FontWeight::SEMIBOLD)
+                .hover(|d| d.bg(white().opacity(0.2)))
+                .map(|d| {
+                    if filled {
+                        d.bg(white().opacity(0.1))
+                    } else {
+                        d.border_color(white().opacity(0.2)).text_color(white().opacity(0.85))
+                    }
+                })
+        };
+        let mut chips: Vec<AnyElement> = all
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, filled))| {
+                let genre = name.clone();
+                tag(i, filled)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let genre = genre.clone();
+                        let _ = this.root.update(cx, |root, cx| root.open_library_genre(genre, window, cx));
+                    }))
+                    .child(name)
+                    .into_any_element()
+            })
+            .collect();
+        if hidden > 0 && !self.spoilers {
+            let reveal = tag(usize::MAX, false).on_click(cx.listener(|this, _, _, cx| {
+                this.spoilers = true;
+                cx.notify();
+            }));
+            chips.push(reveal.child(format!("Mostrar {hidden} com spoiler")).into_any_element());
+        }
+        Some(div().child(heading("Gêneros e tags")).child(div().flex().flex_wrap().gap(rems(0.375)).children(chips)))
+    }
+
+    fn render_ficha(&mut self, m: Metrics, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = Paleta::get(cx);
+        let width_rem = m.panel / m.rem;
+        let (cover, title, gap) = match width_rem {
+            w if w > 100. => (14., 2.25, 2.),
+            w if w > 84. => (13., 2.25, 2.),
+            _ => (11., 1.875, 1.5),
+        };
+        let height = self.ficha.get();
+        let backdrop = (height > 0.).then(|| {
+            let request = art::Request {
+                url: self.anime.cover_medium.clone(),
+                kind: art::Kind::Backdrop(art::Blur::backdrop(p.prefs.fundo)),
+                width: m.panel - 3. * m.rem,
+                height,
+                radius: 1.25 * m.rem,
+            };
+            self.shared.art.update(cx, |art, cx| art.get(request, window, cx))
+        });
+        let (measured, view) = (self.ficha.clone(), cx.weak_entity());
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let now = f32::from(bounds.size.height);
+                if (measured.get() - now).abs() > 0.5 {
+                    measured.set(now);
+                    cx.defer(move |cx| drop(view.update(cx, |_, cx| cx.notify())));
+                }
+            },
+            |_, _, _, _| {},
+        );
+        let color = theme::tinta(self.anime.color.as_deref());
+        let picture = art::picture(&self.shared.art, &self.anime.cover, color, rems(cover), rems(cover / 0.7), rems(0.875), window, cx);
+        let top = div().flex().items_start().gap(rems(gap)).child(picture).child(self.info(title, cx).self_center());
+        let (comment, tags) = (self.comment(), self.tags(cx));
+        let content = if width_rem > 100. {
+            let aside = (comment.is_some() || tags.is_some())
+                .then(|| div().w(rems(24.)).flex_shrink_0().self_center().flex().flex_col().gap(rems(1.25)).children(comment).children(tags));
+            top.children(aside)
+        } else {
+            let aside = (comment.is_some() || tags.is_some()).then(|| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(rems(2.5))
+                    .children(comment.map(|c| c.flex_shrink_0().max_w(rems(24.))))
+                    .children(tags.map(|t| t.flex_1().min_w_0()))
+            });
+            div().flex().flex_col().gap(rems(gap)).child(top).children(aside)
+        };
+        let card = div()
+            .relative()
+            .child(shape::surface(rems(1.25), p.cartao, transparent_black(), None).absolute().inset_0())
+            .children(backdrop.flatten().map(|image| img(image).absolute().inset_0().size_full()))
+            .child(shape::surface(rems(1.25), transparent_black(), p.contorno, None).absolute().inset_0())
+            .child(measure.absolute().inset_0().size_full())
+            .child(content.relative().p(rems(1.5)));
+        div().w_full().flex().flex_col().pt(rems(1.5)).px(rems(1.5)).child(card)
+    }
+
+    fn episode(&self, ep: u32, m: Metrics, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = Paleta::get(cx);
+        let now = chrono::Utc::now().timestamp();
+        let progress = self.entry(cx).map_or(0, |e| e.progress);
+        let width = m.card / m.rem;
+        let (w, h) = (rems(width), rems(width * 9. / 16.));
+        let color = theme::tinta(self.anime.color.as_deref());
+        let light = theme::luz(self.anime.color.as_deref());
+        let number = div().font_family(ROUNDED).font_weight(FontWeight::EXTRA_BOLD).text_color(light);
+        let small = |text: String| div().text_size(rems(0.875)).line_height(rems(1.225)).text_color(p.suave).child(text);
+        let title = |text: String| div().line_clamp(2).text_ellipsis().line_height(rems(1.25)).font_weight(FontWeight::SEMIBOLD).child(text);
+
+        if ep > self.anime.aired(progress, now) {
+            let when = self
+                .anime
+                .next_airing
+                .and_then(|a| date::date_time(a.airing_at, chrono::Datelike::year(&Local::now()), &Local))
+                .map_or("Sem data".to_string(), |when| format!("Sai {when}"));
+            return div()
+                .flex_shrink_0()
+                .w(w)
+                .child(
+                    shape::surface(rems(0.875), color, transparent_black(), None)
+                        .w(w)
+                        .h(h)
+                        .opacity(0.6)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(icon("clock").size(rems(1.5)).text_color(light))
+                        .child(number.relative().text_size(rems(2.25)).child(ep.to_string())),
+                )
+                .child(div().mt_2().child(title(when)))
+                .into_any_element();
+        }
+
+        let seen = ep <= progress || self.watched.contains(&ep);
+        let current = ep == progress + 1;
+        let paused = self.positions.get(&ep).and_then(|&(pos, dur)| resume(pos, dur)).filter(|_| current);
+        let focus = window.use_keyed_state(("ep", ep as u64), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
+        let within = focus.contains_focused(window, cx);
+        let ring = focus.is_focused(window) && window.last_input_was_keyboard();
+
+        let url = self.images.get(&ep).cloned().unwrap_or_default();
+        let picture = art::picture(&self.shared.art, &url, if seen { p.moldura } else { color }, w, h, rems(0.875), window, cx);
+        let known = matches!(self.account, Account::Ready(_));
+        let action = known.then(|| ep_button(ep, progress)).flatten().map(|kind| match kind {
+            EpButton::Mark => "Marcar como visto".to_string(),
+            EpButton::MarkUpTo => format!("Marcar do {} ao {ep} como vistos", progress + 1),
+            EpButton::Unmark => "Desmarcar".to_string(),
+        });
+        let mark = (action.is_some() || seen).then(|| {
+            let saving = self.shared.session.read(cx).saving;
+            let clickable = action.is_some();
+            let tip: SharedString = action.map_or("Visto".into(), Into::into);
+            div()
+                .id(("marcar", ep))
+                .absolute()
+                .top(rems(0.5))
+                .right(rems(0.5))
+                .size(rems(2.25))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_2()
+                .border_color(transparent_black())
+                .bg(p.escuro.opacity(0.82))
+                .text_color(if seen { light } else { white() })
+                .opacity(if seen || current || within { 1. } else { 0. })
+                .group_hover("ep", |d| d.opacity(1.))
+                .focus_visible(|d| d.opacity(1.).border_color(p.texto))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .when(clickable, |d| {
+                    d.tab_index(0).cursor_pointer().hover(|d| d.bg(p.texto).text_color(p.escuro)).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if !saving {
+                                this.click_episode(ep, window, cx);
+                            }
+                        },
+                    ))
+                })
+                .child(icon("check").size(rems(1.125)))
+        });
+        let frame = div()
+            .relative()
+            .w(w)
+            .h(h)
+            .when(seen, |d| d.child(shape::surface(rems(0.875), p.moldura, transparent_black(), None).absolute().inset_0()))
+            .child(picture.when(seen, |d| d.relative().opacity(0.5)))
+            .when(url.is_empty(), |d| {
+                d.child(div().absolute().inset_0().flex().items_center().justify_center().child(number.text_size(rems(2.25)).child(ep.to_string())))
+            })
+            .when(!url.is_empty(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(rems(0.5))
+                        .bottom(rems(0.5))
+                        .min_w(rems(2.))
+                        .px_2()
+                        .py_1()
+                        .flex()
+                        .justify_center()
+                        .rounded(rems(0.375))
+                        .bg(p.escuro.opacity(0.85))
+                        .font_family(ROUNDED)
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .line_height(rems(1.2))
+                        .child(ep.to_string()),
+                )
+            })
+            .child(
+                div().absolute().inset_0().flex().items_center().justify_center().child(
+                    div()
+                        .size(rems(3.25))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(p.texto)
+                        .opacity(if ring { 1. } else { 0. })
+                        .group_hover("ep", |d| d.opacity(1.))
+                        .child(play_triangle(1.25, p.escuro)),
+                ),
+            )
+            .children(paused.map(|(ratio, _)| {
+                div().absolute().left(rems(3.25)).right(rems(0.625)).bottom(rems(0.625)).child(progress_bar(ratio, light))
+            }))
+            .when(ring, |d| d.child(div().absolute().inset(px(-4.)).border_2().border_color(p.texto).rounded(rems(1.33))))
+            .children(mark);
+        let under = if self.busy == Some(ep) {
+            "Procurando...".to_string()
+        } else if let Some((_, left)) = paused {
+            format!("Faltam {left} min")
+        } else {
+            self.dates.get(&ep).cloned().unwrap_or_default()
+        };
+        div()
+            .id(("ep", ep))
+            .group("ep")
+            .track_focus(&focus)
+            .flex_shrink_0()
+            .w(w)
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if this.busy.is_none() {
+                    this.play(ep, window, cx);
+                }
+            }))
+            .child(frame)
+            .child(div().mt_2().child(title(self.titles.get(&ep).cloned().unwrap_or_else(|| format!("Episódio {ep}")))))
+            .child(small(under).mt(rems(0.125)))
+            .into_any_element()
+    }
+
+    fn row_height(&self, row: usize, rows: usize, m: Metrics) -> f32 {
+        match row {
+            0 if self.ficha.get() > 0. => self.ficha.get() + 1.5 * m.rem,
+            0 => 23.5 * m.rem,
+            r if r == rows - 1 => 2.5 * m.rem,
+            1 => 5.5 * m.rem,
+            _ => m.card * 9. / 16. + 6.1 * m.rem,
+        }
+    }
+
+    fn render_rows(&mut self, range: Range<usize>, rows: usize, m: Metrics, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        range
+            .map(|row| {
+                let height = px(self.row_height(row, rows, m));
+                match row {
+                    0 => self.render_ficha(m, window, cx).h(height).into_any_element(),
+                    r if r == rows - 1 => div().w_full().h(height).into_any_element(),
+                    1 => {
+                        let p = Paleta::get(cx);
+                        let now = chrono::Utc::now().timestamp();
+                        let entry = self.entry(cx);
+                        let progress = entry.map_or(0, |e| e.progress);
+                        let behind = self.anime.aired(progress, now).saturating_sub(progress);
+                        div()
+                            .w_full()
+                            .h(height)
+                            .px(rems(1.5))
+                            .flex()
+                            .items_end()
+                            .gap_3()
+                            .pb(rems(0.75))
+                            .child(div().font_family(ROUNDED).font_weight(FontWeight::EXTRA_BOLD).text_size(rems(1.25)).child("Episódios"))
+                            .when(entry.is_some() && behind > 1, |d| {
+                                d.child(div().text_size(rems(0.875)).text_color(p.suave).child(format!("{behind} para ver")))
+                            })
+                            .into_any_element()
+                    }
+                    r => {
+                        let first = (r as u32 - 2) * m.columns + 1;
+                        let last = (first + m.columns - 1).min(m.count);
+                        let cards: Vec<_> = (first..=last).map(|ep| self.episode(ep, m, window, cx)).collect();
+                        div().w_full().h(height).px(rems(1.5)).flex().items_start().gap(rems(1.)).children(cards).into_any_element()
+                    }
+                }
+            })
+            .collect()
+    }
+
+    fn render_fora(&self, f: &Fora, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = Paleta::get(cx);
+        let group = f.others[f.selected].release.group.clone();
+        let rows: Vec<_> = display_order(&f.others)
+            .into_iter()
+            .map(|i| {
+                div()
+                    .id(("fora", i))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(f) = this.fora.as_mut() {
+                            f.selected = i;
+                        }
+                        cx.notify();
+                    }))
+                    .child(release_row(&f.others[i], i == f.selected, cx))
+            })
+            .collect();
+        let seasons = (!f.other_seasons.is_empty()).then(|| {
+            shape::ghost("outras-temporadas", cx).label(format!("Mostrar outras temporadas ({})", f.other_seasons.len())).on_click(
+                cx.listener(|this, _, _, cx| {
+                    if let Some(f) = this.fora.as_mut() {
+                        let outras = std::mem::take(&mut f.other_seasons);
+                        f.others.extend(outras);
+                    }
+                    cx.notify();
+                }),
+            )
         });
         div()
             .absolute()
@@ -548,51 +1015,77 @@ impl EpisodesView {
             .items_center()
             .justify_center()
             .bg(rgba(0x000000b3))
-            // o fundo bloqueia o mouse: sem isso o clique no diálogo também cai na linha de episódio embaixo
+            // o fundo bloqueia o mouse: sem isso o clique no diálogo também cai no cartão de episódio embaixo
             .occlude()
             .child(
-                div()
-                    .w(px(780.))
-                    .max_h(px(520.))
+                shape::surface(rems(1.25), p.cartao, p.contorno, None)
+                    .w(rems(48.))
+                    .max_w_full()
+                    .max_h(rems(32.))
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .p_6()
-                    .rounded_lg()
-                    .bg(t.popover)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(div().text_lg().child("Nenhum grupo liberado tem esse episódio"))
-                    .child(div().id("fora-lista").flex_1().overflow_y_scroll().children(rows).children((!f.other_seasons.is_empty()).then(|| {
-                        Button::new("outras-temporadas").ghost().label(format!("Mostrar outras temporadas ({})", f.other_seasons.len())).on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(f) = this.fora.as_mut() {
-                                let outras = std::mem::take(&mut f.other_seasons);
-                                f.others.extend(outras);
-                            }
-                            cx.notify();
-                        }))
-                    })))
+                    .p(rems(1.5))
                     .child(
                         div()
+                            .relative()
+                            .font_family(ROUNDED)
+                            .font_weight(FontWeight::EXTRA_BOLD)
+                            .text_size(rems(1.25))
+                            .child("Nenhum grupo liberado tem esse episódio"),
+                    )
+                    .child(div().id("fora-lista").relative().flex_1().min_h_0().overflow_y_scroll().children(rows).children(seasons))
+                    .child(
+                        div()
+                            .relative()
                             .flex()
                             .justify_end()
                             .gap_2()
-                            .child(Button::new("cancelar").ghost().label("Cancelar").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.fora = None;
-                                    cx.notify();
-                                },
-                            )))
+                            .child(shape::ghost("cancelar", cx).label("Cancelar").on_click(cx.listener(|this, _, _, cx| {
+                                this.fora = None;
+                                cx.notify();
+                            })))
                             .children(group.map(|g| {
-                                Button::new("liberar").label(format!("Liberar {g}")).on_click(cx.listener(
-                                    move |this, _, window, cx| this.liberar(g.clone(), window, cx),
-                                ))
+                                shape::button("liberar", cx)
+                                    .label(format!("Liberar {g}"))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.liberar(g.clone(), window, cx)))
                             }))
-                            .child(Button::new("baixar").primary().label("Baixar mesmo assim").on_click(
-                                cx.listener(|this, _, window, cx| this.baixar_mesmo_assim(window, cx)),
-                            )),
+                            .child(
+                                shape::primary("baixar", cx)
+                                    .label("Baixar mesmo assim")
+                                    .on_click(cx.listener(|this, _, window, cx| this.baixar_mesmo_assim(window, cx))),
+                            ),
                     ),
             )
+    }
+}
+
+impl Render for EpisodesView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = chrono::Utc::now().timestamp();
+        let progress = self.entry(cx).map_or(0, |e| e.progress);
+        let count = card_count(&self.anime, self.anime.aired(progress, now), now);
+        let rem = f32::from(window.rem_size());
+        let panel = f32::from(ui::panel_width(window));
+        let (columns, card) = library::grid(panel - 3. * rem, 17. * rem, rem);
+        let m = Metrics { panel, card, columns: columns as u32, count, rem };
+        let rows = if count == 0 { 2 } else { count.div_ceil(m.columns) as usize + 3 };
+        let sizes: Rc<Vec<Size<Pixels>>> = Rc::new((0..rows).map(|r| size(px(panel), px(self.row_height(r, rows, m)))).collect());
+        if self.open_at && self.ficha.get() > 0. && !matches!(self.account, Account::Loading) {
+            self.open_at = false;
+            let row = progress.min(count.saturating_sub(1)) / m.columns;
+            if count > LONG && row > 0 {
+                self.scroll.scroll_to_item(2 + row as usize, gpui::ScrollStrategy::Center);
+                cx.notify();
+            }
+        }
+        let list = v_virtual_list(cx.entity(), "episodios", sizes, move |this, range, window, cx| {
+            this.render_rows(range, rows, m, window, cx)
+        })
+        .with_item_to_measure_index(rows - 1)
+        .track_scroll(&self.scroll);
+        let dialog = self.fora.as_ref().map(|f| self.render_fora(f, cx).into_any_element());
+        div().size_full().relative().child(list).child(Scrollbar::vertical(&self.scroll)).children(dialog)
     }
 }
 
@@ -623,6 +1116,23 @@ mod tests {
         assert_eq!(buttons(0), [Some(Mark), Some(MarkUpTo), Some(MarkUpTo), Some(MarkUpTo), Some(MarkUpTo)]);
         assert_eq!(buttons(3), [None, None, Some(Unmark), Some(Mark), Some(MarkUpTo)]);
         assert_eq!(buttons(5), [None, None, None, None, Some(Unmark)]);
+    }
+
+    #[test]
+    fn onde_parou_cartoes_e_espera() {
+        assert_eq!(resume(600., 1440.), Some((600. / 1440., 14)));
+        assert_eq!(resume(1300., 1440.), None);
+        assert_eq!((resume(0., 1440.), resume(5., 0.)), (None, None));
+        let utc = chrono::Utc;
+        let mut a = Anime { episodes: Some(12), next_airing: Some(crate::meta::Airing { episode: 8, airing_at: 86_400 }), ..Default::default() };
+        assert_eq!(card_count(&a, 7, 0), 8);
+        assert_eq!(card_count(&a, 8, 90_000), 8);
+        assert_eq!(waiting(&a, 7, 0, 1970, &utc), "Você está em dia. O 8 sai sex, 02/01 às 00:00");
+        a.next_airing = None;
+        assert_eq!((card_count(&a, 12, 0), waiting(&a, 12, 0, 1970, &utc)), (12, "Você viu tudo".into()));
+        assert_eq!(waiting(&a, 0, 0, 1970, &utc), "Sem episódios ainda");
+        a.upcoming = true;
+        assert_eq!(waiting(&a, 0, 0, 1970, &utc), "Ainda não estreou");
     }
 
     #[test]

@@ -260,7 +260,7 @@ impl Session {
             return;
         }
         let Some(read) = account::read_token(shared.demo, cx) else {
-            return self.finish(anime, before, change, Ok(applied(before, change)), window, cx);
+            return self.finish(shared, anime, before, change, Ok(applied(before, change)), window, cx);
         };
         self.saving = true;
         let (shared, id, generation) = (shared.clone(), anime.id, self.generation);
@@ -277,7 +277,7 @@ impl Session {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving = false;
                 if this.generation == generation {
-                    this.finish(anime, before, change, saved, window, cx);
+                    this.finish(&shared, anime, before, change, saved, window, cx);
                 }
                 cx.notify();
             });
@@ -288,6 +288,7 @@ impl Session {
 
     fn finish(
         &mut self,
+        shared: &Shared,
         anime: Anime,
         before: Option<ListEntry>,
         change: Change,
@@ -298,7 +299,21 @@ impl Session {
         let media_id = anime.id;
         let (entry, invalid) = match saved {
             Ok(after) => {
-                ui::toast(saved_message(before, change, after), window, cx);
+                let message = saved_message(before, change, after);
+                match undo(before, change, after) {
+                    Some(back) => {
+                        let (shared, anime, session, generation) = (shared.clone(), anime.clone(), cx.entity(), self.generation);
+                        ui::toast_action(message, "Desfazer", window, cx, move |window, cx| {
+                            session.update(cx, |s, cx| {
+                                // a conta pode ter mudado com o aviso na tela
+                                if s.generation == generation {
+                                    s.save(&shared, anime.clone(), Some(after), back, window, cx);
+                                }
+                            });
+                        });
+                    }
+                    None => ui::toast(message, window, cx),
+                }
                 self.reload |= self.loading;
                 if let Account::Ready(data) = &mut self.account {
                     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -319,6 +334,18 @@ impl Session {
         };
         cx.emit(Saved { media_id, entry, invalid });
         cx.notify();
+    }
+}
+
+// Fora da lista não tem volta: desfazer seria remover.
+fn undo(before: Option<ListEntry>, change: Change, after: ListEntry) -> Option<Change> {
+    let before = before?;
+    if matches!(change, Change::Score(_)) {
+        None
+    } else if after.progress != before.progress {
+        Some(Change::Progress { progress: before.progress, status: before.status })
+    } else {
+        (after.status != before.status).then_some(Change::Status(before.status))
     }
 }
 
@@ -407,6 +434,20 @@ mod tests {
         std::fs::write(dir.join(LIST_FILE), "{").unwrap();
         assert!(read_cache(&dir).is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn desfazer_grava_o_progresso_e_o_status_de_antes() {
+        let watching = have(Status::Current, 4, None);
+        let mark = Change::Progress { progress: 12, status: Status::Completed };
+        assert_eq!(undo(Some(watching), mark, have(Status::Completed, 12, None)), Some(Change::Progress { progress: 4, status: Status::Current }));
+        let paused = Change::Status(Status::Paused);
+        assert_eq!(undo(Some(watching), paused, have(Status::Paused, 4, None)), Some(Change::Status(Status::Current)));
+        let done = Change::Status(Status::Completed);
+        assert_eq!(undo(Some(watching), done, have(Status::Completed, 12, None)), Some(Change::Progress { progress: 4, status: Status::Current }));
+        assert_eq!(undo(None, mark, have(Status::Completed, 12, None)), None);
+        assert_eq!(undo(Some(watching), Change::Score(85), have(Status::Current, 4, Some(8.5))), None);
+        assert_eq!(undo(Some(watching), Change::Status(Status::Current), watching), None);
     }
 
     #[test]

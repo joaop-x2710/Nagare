@@ -183,13 +183,25 @@ impl Nagare {
     }
 
     pub fn open_library(&mut self, status: Option<Status>, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.history.current(), Screen::Library(l) if l.read(cx).status() == status) {
-            return;
+        if !matches!(self.history.current(), Screen::Library(l) if l.read(cx).status() == status) {
+            self.show_library(status, None, window, cx);
         }
+    }
+
+    pub fn open_library_genre(&mut self, genre: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_library(None, Some(genre), window, cx);
+    }
+
+    fn show_library(&mut self, status: Option<Status>, genre: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let (shared, root) = (self.shared.clone(), cx.weak_entity());
-        let view = cx.new(|cx| LibraryView::new(shared, root, status, cx));
+        let view = cx.new(|cx| LibraryView::new(shared, root, status, genre, window, cx));
         self.go(Screen::Library(view), cx);
         self.refresh_list(window, cx);
+    }
+
+    pub fn open_search_for(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_search(window, cx);
+        self.search.update(cx, |s, cx| s.set_query(query, window, cx));
     }
 
     pub fn open_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -383,7 +395,8 @@ fn start_backend(shared: Shared, host: isize, dir: PathBuf, window: &mut Window,
 }
 
 fn fit_text(window: &mut Window, cx: &mut gpui::App) {
-    let size = theme::font_size(window.display(cx).map_or(1920., |d| f32::from(d.bounds().size.width)));
+    let monitor = window.display(cx).map_or(1920., |d| f32::from(d.bounds().size.width));
+    let size = theme::font_size(monitor, f32::from(window.viewport_size().width));
     if Theme::global(cx).font_size != size {
         Theme::global_mut(cx).font_size = size;
         cx.refresh_windows();

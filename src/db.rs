@@ -1,6 +1,7 @@
 use crate::cache::CacheEntry;
 use anyhow::Result;
 use rusqlite::{Connection, params};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -164,6 +165,14 @@ impl Db {
         .ok()
     }
 
+    pub fn positions(&self, anilist_id: i64) -> HashMap<u32, (f64, f64)> {
+        let conn = self.0.lock().unwrap();
+        let Ok(mut stmt) = conn.prepare("SELECT episode, pos, dur FROM progress WHERE anilist_id = ?1 ORDER BY last_played") else {
+            return HashMap::new();
+        };
+        stmt.query_map([anilist_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?)))).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
     /// Episódios assistidos do anime, pra marca na lista (qualquer release do episódio conta).
     pub fn watched_episodes(&self, anilist_id: i64) -> Vec<u32> {
         let conn = self.0.lock().unwrap();
@@ -283,6 +292,8 @@ mod tests {
         db.save_progress("z", 8, 4, 99.0, 100.0).unwrap();
         assert_eq!(db.watched_episodes(7), [1]);
         assert!(db.watched_episodes(9).is_empty());
+        assert!(db.positions(9).is_empty());
+        assert!(db.positions(7).contains_key(&1));
     }
 
     #[test]

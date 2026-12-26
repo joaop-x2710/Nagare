@@ -77,7 +77,7 @@ pub fn window_buttons(window: &Window, cx: &App) -> Div {
         ("maximizar", restore, WindowControlArea::Max, p.cartao, p.texto),
         ("fechar", "x", WindowControlArea::Close, oklch(0.58, 0.2, 25.), white()),
     ];
-    div().flex().self_stretch().ml(rems(0.25)).children(buttons.map(|(id, name, area, bg, fg)| {
+    div().flex().flex_shrink_0().self_stretch().ml(rems(0.25)).children(buttons.map(|(id, name, area, bg, fg)| {
         div()
             .id(id)
             .occlude()
@@ -101,7 +101,7 @@ fn over_drag(child: impl IntoElement) -> Div {
     div().occlude().flex_shrink_0().child(child)
 }
 
-fn popup(width: Rems, cx: &App) -> Div {
+pub(crate) fn popup(width: Rems, cx: &App) -> Div {
     let p = Paleta::get(cx);
     shape::surface(rems(1.25), p.cartao, p.linha, None)
         .mt(rems(0.5))
@@ -112,7 +112,7 @@ fn popup(width: Rems, cx: &App) -> Div {
         .text_color(p.texto)
 }
 
-fn arrows(content: Div, container: FocusHandle) -> Div {
+pub(crate) fn arrows(content: Div, container: FocusHandle) -> Div {
     content.on_key_down(move |e: &KeyDownEvent, window, cx| {
         let forward = match e.keystroke.key.as_str() {
             "down" | "right" => true,
@@ -127,7 +127,7 @@ fn arrows(content: Div, container: FocusHandle) -> Div {
     })
 }
 
-fn item(id: impl Into<gpui::ElementId>, radius: Rems, cx: &App) -> Stateful<Div> {
+pub(crate) fn item(id: impl Into<gpui::ElementId>, radius: Rems, cx: &App) -> Stateful<Div> {
     let ring = Paleta::get(cx).texto;
     div()
         .id(id)
@@ -477,7 +477,7 @@ impl Nagare {
             .items_center()
             .gap(rems(0.625))
             .h(rems(2.25))
-            .w((rem * 25.).min(window.viewport_size().width * 0.28))
+            .w_full()
             .px(rems(0.875))
             .rounded(px(999.))
             .bg(p.cartao)
@@ -488,8 +488,10 @@ impl Nagare {
             .focus_visible(|d| d.border_color(p.texto))
             .on_click(cx.listener(|this, _, window, cx| this.open_search(window, cx)))
             .child(icon("search").size(rems(1.125)))
-            .child(div().flex_1().child("Buscar anime"))
-            .child(div().text_size(rems(0.8125)).child("Ctrl K"));
+            .child(div().flex_1().min_w_0().truncate().child("Buscar anime"))
+            .child(div().flex_shrink_0().text_size(rems(0.8125)).child("Ctrl K"));
+        // é ela que cede espaço na janela estreita
+        let search = div().occlude().min_w_0().w((rem * 25.).min(window.viewport_size().width * 0.28)).child(search);
 
         let settings = Popover::new(("aparencia", nav))
             .appearance(false)
@@ -526,7 +528,7 @@ impl Nagare {
             .child(over_drag(start))
             .child(over_drag(list))
             .child(div().flex_1())
-            .child(over_drag(search))
+            .child(search)
             .child(div().flex_1())
             .child(over_drag(settings))
             .child(over_drag(profile))

@@ -52,7 +52,6 @@ pub struct Statistics {
 #[serde(rename_all = "camelCase")]
 pub struct AnimeStats {
     pub count: u64,
-    pub episodes_watched: u64,
     pub minutes_watched: u64,
     /// De 0 a 100.
     pub mean_score: f64,
@@ -136,7 +135,6 @@ pub fn raw_score(score: Option<f64>) -> u8 {
 }
 
 #[derive(Default)]
-#[allow(dead_code)] // as telas da parte 2 leem os campos novos
 pub struct Entry {
     pub anime: Anime,
     pub list: ListEntry,
@@ -214,7 +212,16 @@ struct EntryData {
 #[derive(Deserialize)]
 struct EntryMedia {
     #[serde(rename = "mediaListEntry")]
-    entry: Option<RawListEntry>,
+    entry: Option<RawEntryNotes>,
+    description: Option<String>,
+    #[serde(flatten)]
+    media: Option<Media>,
+}
+#[derive(Deserialize)]
+struct RawEntryNotes {
+    #[serde(flatten)]
+    list: RawListEntry,
+    notes: Option<String>,
 }
 #[derive(Deserialize)]
 struct SaveData {
@@ -268,10 +275,84 @@ pub(crate) fn parse_list(status: u16, body: &str) -> Result<Vec<Entry>, AuthErro
         .collect())
 }
 
-fn parse_entry(status: u16, body: &str) -> Result<Option<ListEntry>, AuthError> {
+#[derive(Default)]
+pub struct Page {
+    pub anime: Option<Anime>,
+    pub synopsis: Option<String>,
+    pub entry: Option<ListEntry>,
+    pub notes: Option<String>,
+}
+
+fn parse_page(status: u16, body: &str) -> Result<Page, AuthError> {
     let media = parse_data::<EntryData>(status, body)?.media.ok_or_else(|| unexpected(status))?;
-    // Entrada sem status não vira "fora da lista": marcar por cima apagaria o progresso dela.
-    media.entry.map(|e| e.entry().ok_or_else(|| unexpected(status))).transpose()
+    let (mut entry, mut notes) = (None, None);
+    if let Some(raw) = media.entry {
+        notes = raw.notes.filter(|n| !n.trim().is_empty());
+        // Entrada sem status não vira "fora da lista": marcar por cima apagaria o progresso dela.
+        entry = Some(raw.list.entry().ok_or_else(|| unexpected(status))?);
+    }
+    let synopsis = media.description.map(|d| plain_text(&d)).filter(|d| !d.is_empty());
+    Ok(Page { anime: media.media.map(Anime::from), synopsis, entry, notes })
+}
+
+fn plain_text(html: &str) -> String {
+    let mut text = String::new();
+    let mut rest = html;
+    while let Some(i) = rest.find(['<', '&']) {
+        text.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let tag = rest.starts_with('<');
+        let end = rest.find(if tag { '>' } else { ';' }).filter(|&end| tag || end <= 10);
+        let piece = end.and_then(|end| {
+            let inner = &rest[1..end];
+            if tag {
+                let looks_like_tag = inner.starts_with(|c: char| c.is_ascii_alphabetic() || c == '/');
+                let line = inner.trim_start_matches('/').get(..2).is_some_and(|n| n.eq_ignore_ascii_case("br"));
+                looks_like_tag.then(|| if line { "\n".to_string() } else { String::new() })
+            } else {
+                entity(inner).map(String::from)
+            }
+        });
+        match (piece, end) {
+            (Some(piece), Some(end)) => {
+                text.push_str(&piece);
+                rest = &rest[end + 1..];
+            }
+            _ => {
+                text.push_str(&rest[..1]);
+                rest = &rest[1..];
+            }
+        }
+    }
+    text.push_str(rest);
+    let lines: Vec<String> = text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
+    lines.join("\n")
+}
+
+fn entity(name: &str) -> Option<char> {
+    Some(match name {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "mdash" => '\u{2014}',
+        "ndash" => '\u{2013}',
+        "hellip" => '\u{2026}',
+        "rsquo" => '\u{2019}',
+        "lsquo" => '\u{2018}',
+        "rdquo" => '\u{201d}',
+        "ldquo" => '\u{201c}',
+        _ => {
+            let number = name.strip_prefix('#')?;
+            let code = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+                None => number.parse().ok()?,
+            };
+            char::from_u32(code)?
+        }
+    })
 }
 
 fn parse_saved(status: u16, body: &str) -> Result<ListEntry, AuthError> {
@@ -293,22 +374,21 @@ fn save_request(media_id: i64, change: Change) -> serde_json::Value {
     serde_json::json!({ "query": query, "variables": variables })
 }
 
-async fn post(http: &reqwest::Client, token: &Token, body: serde_json::Value) -> Result<(u16, String), AuthError> {
+async fn post(http: &reqwest::Client, token: impl Into<Option<&Token>>, body: serde_json::Value) -> Result<(u16, String), AuthError> {
+    let token = token.into();
     let response = async {
-        let r = http
-            .post("https://graphql.anilist.co")
-            .header("content-type", "application/json")
-            .bearer_auth(&token.0)
-            .body(body.to_string())
-            .send()
-            .await?;
+        let mut request = http.post("https://graphql.anilist.co").header("content-type", "application/json");
+        if let Some(token) = token {
+            request = request.bearer_auth(&token.0);
+        }
+        let r = request.body(body.to_string()).send().await?;
         let status = r.status().as_u16();
         Ok::<_, reqwest::Error>((status, r.text().await?))
     };
     response.await.map_err(|_| AuthError::Other("Não consegui falar com o AniList. Confira a internet e tente de novo.".into()))
 }
 
-const VIEWER_QUERY: &str = "query{Viewer{id name avatar{medium} statistics{anime{count episodesWatched minutesWatched meanScore}}}}";
+const VIEWER_QUERY: &str = "query{Viewer{id name avatar{medium} statistics{anime{count minutesWatched meanScore}}}}";
 
 const LIST_QUERY: &str = concat!(
     "query($id:Int){MediaListCollection(userId:$id,type:ANIME,sort:UPDATED_TIME_DESC){lists{entries{status progress score(format:POINT_10_DECIMAL) notes updatedAt createdAt startedAt{year month day} completedAt{year month day} media{",
@@ -316,17 +396,22 @@ const LIST_QUERY: &str = concat!(
     "}}}}}"
 );
 
-const ENTRY_QUERY: &str = "query($id:Int){Media(id:$id,type:ANIME){mediaListEntry{status progress score(format:POINT_10_DECIMAL)}}}";
+const ENTRY_QUERY: &str = concat!(
+    "query($id:Int){Media(id:$id,type:ANIME){mediaListEntry{status progress score(format:POINT_10_DECIMAL) notes} description(asHtml:false) ",
+    media_fields!(),
+    "}}"
+);
 
-pub async fn entry(http: &reqwest::Client, token: &Token, media_id: i64) -> Result<Option<ListEntry>, AuthError> {
+/// Sem token é a consulta pública: a ficha vem, a entrada não.
+pub async fn page(http: &reqwest::Client, token: Option<&Token>, media_id: i64) -> Result<Page, AuthError> {
     let (status, text) = post(http, token, serde_json::json!({ "query": ENTRY_QUERY, "variables": { "id": media_id } })).await?;
-    parse_entry(status, &text)
+    parse_page(status, &text)
 }
 
 /// Escreve na conta da pessoa: só a partir de um clique dela. `before` é a entrada que ela tinha na tela.
 pub async fn save(http: &reqwest::Client, token: &Token, media_id: i64, before: Option<ListEntry>, change: Change) -> Result<ListEntry, AuthError> {
     // Mudou em outro lugar com a tela aberta: gravar por cima perderia o progresso de lá.
-    if entry(http, token, media_id).await? != before {
+    if page(http, Some(token), media_id).await?.entry != before {
         return Err(AuthError::Other("Este anime mudou na sua lista do AniList. Confira e clique de novo.".into()));
     }
     let (status, text) = post(http, token, save_request(media_id, change)).await?;
@@ -375,7 +460,7 @@ mod tests {
         assert_eq!((v.id, v.name.as_str()), (7, "fulano"));
         assert_eq!(v.avatar.and_then(|a| a.medium).as_deref(), Some("u"));
         let s = v.statistics.anime;
-        assert_eq!((s.count, s.episodes_watched, s.minutes_watched, s.mean_score), (3, 40, 900, 73.37));
+        assert_eq!((s.count, s.minutes_watched, s.mean_score), (3, 900, 73.37));
     }
 
     fn list_item(id: i64, status: &str) -> String {
@@ -533,7 +618,7 @@ mod tests {
 
     #[test]
     fn entrada_de_um_anime() {
-        let ok = |body| parse_entry(200, body).ok();
+        let ok = |body| parse_page(200, body).ok().map(|p| p.entry);
         assert_eq!(ok(r#"{"data":{"Media":{"mediaListEntry":null}}}"#), Some(None));
         assert_eq!(
             ok(r#"{"data":{"Media":{"mediaListEntry":{"status":"PAUSED","progress":3,"score":7.5}}}}"#),
@@ -541,11 +626,29 @@ mod tests {
         );
         assert_eq!(ok(r#"{"data":{"Media":{"mediaListEntry":{"status":null,"progress":3,"score":0}}}}"#), None);
         let bad = r#"{"data":null,"errors":[{"message":"Invalid token","status":400}]}"#;
-        assert!(matches!(parse_entry(400, bad), Err(AuthError::Invalid)));
-        assert!(matches!(parse_entry(401, "{}"), Err(AuthError::Invalid)));
+        assert!(matches!(parse_page(400, bad), Err(AuthError::Invalid)));
+        assert!(matches!(parse_page(401, "{}"), Err(AuthError::Invalid)));
         for status in [404, 429, 500] {
-            assert!(matches!(parse_entry(status, r#"{"data":{"Media":null}}"#), Err(AuthError::Other(_))), "{status}");
+            assert!(matches!(parse_page(status, r#"{"data":{"Media":null}}"#), Err(AuthError::Other(_))), "{status}");
         }
+    }
+
+    #[test]
+    fn pagina_traz_ficha_comentario_e_sinopse_sem_html() {
+        let body = r#"{"data":{"Media":{"id":5,"title":{"romaji":"A"},"description":"<i>Um</i>&nbsp;dia<br>\n<br>\nOutro &amp; fim","mediaListEntry":{"status":"CURRENT","progress":1,"score":0,"notes":"  "}}}}"#;
+        let Ok(page) = parse_page(200, body) else { panic!("recusou") };
+        assert_eq!(page.anime.map(|a| (a.id, a.title)), Some((5, "A".to_string())));
+        assert_eq!(page.synopsis.as_deref(), Some("Um dia\nOutro & fim"));
+        assert_eq!((page.entry.map(|e| e.progress), page.notes), (Some(1), None));
+    }
+
+    #[test]
+    fn html_da_sinopse() {
+        assert_eq!(plain_text("a<br/>b<BR>c"), "a\nb\nc");
+        assert_eq!(plain_text(r#"<a href="x">link</a> &#39;q&#x27; &lt;3"#), "link 'q' <3");
+        assert_eq!(plain_text("1 < 2 & 3; &nada; R&D"), "1 < 2 & 3; &nada; R&D");
+        assert_eq!(plain_text("  ação\n\n\n  <b></b> "), "ação");
+        assert_eq!(plain_text("& ação ção ção;"), "& ação ção ção;");
     }
 
     #[test]

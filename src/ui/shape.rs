@@ -2,7 +2,10 @@ use gpui::{
     App, Bounds, Div, ElementId, HitboxBehavior, Hsla, PathBuilder, Pixels, Point, Rems, SharedString, canvas, div, point,
     prelude::*, px, rems, transparent_black, white,
 };
-use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_component::{
+    Sizable as _, Theme,
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
+};
 
 use super::theme::Paleta;
 
@@ -74,7 +77,16 @@ pub fn surface(radius: Rems, color: Hsla, outline: Hsla, hover: Option<Hsla>) ->
 fn capsule(id: impl Into<ElementId>, color: Hsla, text: Hsla, hover: Hsla, cx: &App) -> Button {
     let variant = ButtonCustomVariant::new(cx).color(color).foreground(text).hover(hover).active(hover);
     // o componente pinta a cor de repouso de uma variante própria a 20%: o `bg` devolve a cor cheia
-    Button::new(id).custom(variant).bg(color).rounded(px(999.)).h(rems(2.25)).px(rems(1.125)).font_weight(gpui::FontWeight::SEMIBOLD)
+    // o kit desenha o ícone a 75% do tamanho e ignora outro: aqui ele sai com 1.125rem e o texto com 1rem
+    let size = Theme::global(cx).font_size * 1.5;
+    Button::new(id)
+        .with_size(size)
+        .custom(variant)
+        .bg(color)
+        .rounded(px(999.))
+        .h(rems(2.25))
+        .px(rems(1.125))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
 }
 
 pub fn primary(id: impl Into<ElementId>, cx: &App) -> Button {
@@ -96,7 +108,6 @@ pub fn tab(id: impl Into<ElementId>, current: bool, cx: &App) -> Button {
     capsule(id, color, text, hover, cx).px(rems(1.))
 }
 
-#[allow(dead_code)] // parte 2: filtros
 pub fn chip(id: impl Into<ElementId>, active: bool, cx: &App) -> Button {
     let p = Paleta::get(cx);
     let (color, text, hover) = if active { (p.acento_fraco, p.acento, p.acento_fraco) } else { (p.cartao, p.suave, p.alto) };
@@ -108,7 +119,7 @@ pub fn icon_button(id: impl Into<ElementId>, icon: &str, cx: &App) -> Button {
     capsule(id, transparent_black(), p.suave, p.cartao, cx).icon(super::icon(icon)).size(rems(2.25)).px_0()
 }
 
-#[allow(dead_code)] // partes 2 e 3: "Novo", "Visto"
+#[allow(dead_code)] // parte 3: "Novo", "Visto"
 pub fn badge(text: impl Into<SharedString>, new: bool, cx: &App) -> Div {
     let p = Paleta::get(cx);
     let (color, fg) = if new { (p.acento_fraco, p.acento) } else { (white().opacity(0.09), p.suave) };

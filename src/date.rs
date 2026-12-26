@@ -20,6 +20,11 @@ pub fn premiere(year: Option<i32>, month: Option<u32>, day: Option<u32>) -> Opti
     })
 }
 
+pub fn day<Tz: TimeZone>(unix: i64, tz: &Tz) -> Option<String> {
+    let d = tz.timestamp_opt(unix, 0).single()?.naive_local();
+    Some(format!("{:02}/{:02}/{}", d.day(), d.month(), d.year()))
+}
+
 /// Data de um `airDateUtc` do ani.zip.
 pub fn air_date<Tz: TimeZone>(utc: &str, tz: &Tz) -> Option<String> {
     let d = DateTime::parse_from_rfc3339(utc).ok()?.with_timezone(tz).naive_local();
@@ -58,6 +63,7 @@ mod tests {
 
     #[test]
     fn data_do_episodio() {
+        assert_eq!(day(unix("2027-01-01T01:00:00Z"), &brt()).as_deref(), Some("31/12/2026"));
         assert_eq!(air_date("2016-04-04T13:30:00Z", &brt()).as_deref(), Some("04/04/2016"));
         assert_eq!(air_date("2016-04-04T01:30:00Z", &brt()).as_deref(), Some("03/04/2016"));
         assert_eq!(air_date("", &brt()), None);

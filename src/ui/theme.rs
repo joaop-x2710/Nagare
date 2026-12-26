@@ -155,11 +155,21 @@ fn hex(v: u32) -> Hsla {
 }
 
 pub fn tinta(cor: Option<&str>) -> Hsla {
+    let (c, h) = tom(cor);
+    oklch(0.33, c.min(0.035), h)
+}
+
+pub fn luz(cor: Option<&str>) -> Hsla {
+    let (c, h) = tom(cor);
+    oklch(0.83, c.min(0.13), h)
+}
+
+fn tom(cor: Option<&str>) -> (f32, f32) {
     let rgb = cor
         .and_then(|c| u32::from_str_radix(c.strip_prefix('#')?, 16).ok())
         .unwrap_or(0x5d9fd6);
     let (_, c, h) = to_oklch(gpui::rgb(rgb));
-    oklch(0.33, c.min(0.035), h)
+    (c, h)
 }
 
 fn to_oklch(c: Rgba) -> (f32, f32, f32) {
@@ -174,8 +184,9 @@ fn to_oklch(c: Rgba) -> (f32, f32, f32) {
     (light, a.hypot(b), b.atan2(a).to_degrees())
 }
 
-pub fn font_size(monitor: f32) -> Pixels {
-    px((16. + (monitor - 1920.) / 320.).clamp(15., 18.))
+/// O texto grande de monitor grande só vale com a janela larga: nela estreita, a barra não cabe.
+pub fn font_size(monitor: f32, window: f32) -> Pixels {
+    px((16. + (monitor - 1920.) / 320.).clamp(15., 18.).min((window / 87.).floor().max(16.)))
 }
 
 pub fn apply(prefs: Prefs, cx: &mut App) {
@@ -188,6 +199,7 @@ pub fn apply(prefs: Prefs, cx: &mut App) {
         t.foreground = p.texto;
         t.popover = p.cartao;
         t.popover_foreground = p.texto;
+        t.radius = px(16.);
         t.border = p.linha;
         t.input = p.linha;
         t.primary = p.acento;
@@ -261,7 +273,11 @@ mod tests {
     #[test]
     fn texto_base_entre_15_e_18() {
         for (monitor, size) in [(1280., 15.), (1600., 15.), (1920., 16.), (2560., 18.), (3840., 18.)] {
-            assert_eq!(font_size(monitor), px(size), "{monitor}");
+            assert_eq!(font_size(monitor, monitor), px(size), "{monitor}");
         }
+        for (window, size) in [(960., 16.), (1391., 16.), (1479., 17.), (1584., 18.)] {
+            assert_eq!(font_size(2560., window), px(size), "{window}");
+        }
+        assert_eq!(font_size(1280., 960.), px(15.));
     }
 }
