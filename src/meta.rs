@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // a parte 2 lê os campos da ficha e dos filtros
 pub struct Anime {
     pub id: i64,
     /// Título pra mostrar: inglês, ou romaji se não houver.
@@ -10,11 +11,40 @@ pub struct Anime {
     /// Os grupos de release nomeiam os arquivos em romaji: é ele que vai pra busca no Nyaa.
     pub romaji: String,
     pub english: Option<String>,
+    /// Capa grande (460 px).
     pub cover: String,
+    /// Capa média (230 px).
+    pub cover_medium: String,
+    /// Cor média da capa, `#rrggbb`.
+    pub color: Option<String>,
+    pub synonyms: Vec<String>,
+    pub format: Option<String>,
+    pub status: Option<String>,
+    /// Minutos por episódio.
+    pub duration: Option<u32>,
+    pub genres: Vec<String>,
+    pub tags: Vec<Tag>,
+    pub country: Option<String>,
+    pub start: Option<FuzzyDate>,
+    pub studio: Option<String>,
     pub episodes: Option<u32>,
     pub next_airing: Option<Airing>,
     /// Ainda não estreou: o total de episódios é só o previsto.
     pub upcoming: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tag {
+    pub name: String,
+    pub rank: u32,
+    pub spoiler: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+pub struct FuzzyDate {
+    pub year: Option<i32>,
+    pub month: Option<u32>,
+    pub day: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -36,7 +66,14 @@ impl Anime {
     }
 }
 
-const SEARCH_QUERY: &str = "query($q:String){Page(perPage:20){media(search:$q,type:ANIME){id title{romaji english} episodes status nextAiringEpisode{episode airingAt} coverImage{large}}}}";
+macro_rules! media_fields {
+    () => {
+        "id title{romaji english} synonyms format status episodes duration genres tags{name rank isMediaSpoiler isGeneralSpoiler isAdult} countryOfOrigin startDate{year month day} nextAiringEpisode{episode airingAt} coverImage{extraLarge large color} studios(isMain:true){nodes{name}}"
+    };
+}
+pub(crate) use media_fields;
+
+const SEARCH_QUERY: &str = concat!("query($q:String){Page(perPage:20){media(search:$q,type:ANIME){", media_fields!(), "}}}");
 
 #[derive(Deserialize)]
 struct SearchResponse {
@@ -51,16 +88,24 @@ struct SearchData {
 struct Page {
     media: Vec<Media>,
 }
+/// Tudo opcional: um campo ausente ou `null` nunca derruba a lista inteira.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Media {
     id: i64,
-    title: MediaTitle,
-    episodes: Option<u32>,
+    title: Option<MediaTitle>,
+    synonyms: Option<Vec<Option<String>>>,
+    format: Option<String>,
     status: Option<String>,
-    #[serde(rename = "nextAiringEpisode")]
-    next_airing: Option<Airing>,
-    #[serde(rename = "coverImage")]
-    cover: Cover,
+    episodes: Option<u32>,
+    duration: Option<u32>,
+    genres: Option<Vec<Option<String>>>,
+    tags: Option<Vec<Option<MediaTag>>>,
+    country_of_origin: Option<String>,
+    start_date: Option<FuzzyDate>,
+    next_airing_episode: Option<Airing>,
+    cover_image: Option<Cover>,
+    studios: Option<Studios>,
 }
 #[derive(Deserialize)]
 struct MediaTitle {
@@ -68,9 +113,28 @@ struct MediaTitle {
     english: Option<String>,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MediaTag {
+    name: Option<String>,
+    rank: Option<u32>,
+    is_media_spoiler: Option<bool>,
+    is_general_spoiler: Option<bool>,
+    is_adult: Option<bool>,
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 struct Cover {
-    #[serde(alias = "medium")]
+    extra_large: Option<String>,
     large: Option<String>,
+    color: Option<String>,
+}
+#[derive(Deserialize)]
+struct Studios {
+    nodes: Option<Vec<Option<Studio>>>,
+}
+#[derive(Deserialize)]
+struct Studio {
+    name: Option<String>,
 }
 
 pub fn parse_search(json: &str) -> Result<Vec<Anime>> {
@@ -80,16 +144,37 @@ pub fn parse_search(json: &str) -> Result<Vec<Anime>> {
 
 impl From<Media> for Anime {
     fn from(m: Media) -> Self {
-        let romaji = m.title.romaji.unwrap_or_default();
+        let (romaji, english) = m.title.map_or((None, None), |t| (t.romaji, t.english));
+        let romaji = romaji.unwrap_or_default();
+        let cover = m.cover_image.unwrap_or_default();
+        let large = cover.extra_large.clone().or_else(|| cover.large.clone()).unwrap_or_default();
+        let tags = m.tags.into_iter().flatten().flatten().filter(|t| t.is_adult != Some(true)).filter_map(|t| {
+            Some(Tag {
+                name: t.name?,
+                rank: t.rank.unwrap_or(0),
+                spoiler: t.is_media_spoiler == Some(true) || t.is_general_spoiler == Some(true),
+            })
+        });
         Anime {
             id: m.id,
-            title: m.title.english.clone().unwrap_or_else(|| romaji.clone()),
+            title: english.clone().unwrap_or_else(|| romaji.clone()),
             romaji,
-            english: m.title.english,
-            cover: m.cover.large.unwrap_or_default(),
+            english,
+            cover_medium: cover.large.unwrap_or_else(|| large.clone()),
+            cover: large,
+            color: cover.color,
+            synonyms: m.synonyms.into_iter().flatten().flatten().collect(),
+            format: m.format,
+            duration: m.duration,
+            genres: m.genres.into_iter().flatten().flatten().collect(),
+            tags: tags.collect(),
+            country: m.country_of_origin,
+            start: m.start_date,
+            studio: m.studios.and_then(|s| s.nodes).into_iter().flatten().flatten().find_map(|s| s.name),
             episodes: m.episodes,
-            next_airing: m.next_airing,
+            next_airing: m.next_airing_episode,
             upcoming: m.status.as_deref() == Some("NOT_YET_RELEASED"),
+            status: m.status,
         }
     }
 }
@@ -205,16 +290,7 @@ mod tests {
 
     #[test]
     fn available_cai_no_total_ou_zero() {
-        let a = |episodes, next_airing| Anime {
-            id: 1,
-            title: "x".into(),
-            romaji: "x".into(),
-            english: None,
-            cover: String::new(),
-            episodes,
-            next_airing,
-            upcoming: false,
-        };
+        let a = |episodes, next_airing| Anime { id: 1, episodes, next_airing, ..Default::default() };
         let ep8 = Some(Airing { episode: 8, airing_at: 0 });
         assert_eq!(a(Some(26), None).available(), 26);
         assert_eq!(a(Some(26), ep8).available(), 7);

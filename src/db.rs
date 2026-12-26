@@ -63,6 +63,15 @@ impl Db {
         Ok(Db(Mutex::new(conn)))
     }
 
+    pub fn setting(&self, key: &str) -> Option<String> {
+        self.0.lock().unwrap().query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| r.get(0)).ok()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.0.lock().unwrap().execute("INSERT OR REPLACE INTO settings VALUES (?1, ?2)", params![key, value])?;
+        Ok(())
+    }
+
     pub fn cache_cap_gb(&self) -> u64 {
         self.0
             .lock()

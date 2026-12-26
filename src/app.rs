@@ -7,8 +7,11 @@ use std::{
     time::Duration,
 };
 
-use gpui::{Context, DispatchPhase, Entity, KeyDownEvent, Window, canvas, div, prelude::*};
-use gpui_component::ActiveTheme as _;
+use gpui::{
+    Context, DispatchPhase, Entity, KeystrokeEvent, MouseButton, MouseDownEvent, NavigationDirection, Subscription, Window, canvas,
+    div, prelude::*, rems,
+};
+use gpui_component::Theme;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::SetFocus};
 
@@ -16,13 +19,24 @@ use crate::{
     cache,
     db::Db,
     meta::{Anime, EpKey},
+    anilist::Status,
     nyaa::Candidate,
     player::{host::Host, mpv::{Mpv, MpvEvent}},
+    session::Session,
     setup,
     torrent::Engine,
     ui::{
-        self, episodes::EpisodesView, groups::GroupsView, library::LibraryView, player_view::PlayerView, search::SearchView,
+        self,
+        art::Art,
+        episodes::EpisodesView,
+        groups::GroupsView,
+        library::LibraryView,
+        player_view::PlayerView,
+        search::SearchView,
         settings::SettingsView,
+        shape,
+        shell::History,
+        theme::{self, Paleta},
     },
 };
 
@@ -35,6 +49,10 @@ pub struct Shared {
     /// Sobem em segundo plano ao abrir o app; vazios até lá.
     pub engine: Arc<OnceLock<Engine>>,
     pub mpv: Arc<OnceLock<Mpv>>,
+    pub dir: PathBuf,
+    pub demo: bool,
+    pub session: Entity<Session>,
+    pub art: Entity<Art>,
 }
 
 impl Shared {
@@ -49,8 +67,18 @@ impl Shared {
     }
 }
 
+pub fn demo_dir() -> Option<PathBuf> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var_os("NAGARE_DEMO").filter(|d| !d.is_empty()).map(PathBuf::from)
+}
+
 /// `%LOCALAPPDATA%\Nagare`
 pub fn data_dir() -> PathBuf {
+    if let Some(demo) = demo_dir() {
+        return demo;
+    }
     PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA")).join("Nagare")
 }
 
@@ -70,8 +98,9 @@ fn mpv_exe() -> PathBuf {
     data_dir().join("mpv").join("mpv.exe")
 }
 
+#[derive(Clone)]
 pub enum Screen {
-    Search,
+    Home,
     Library(Entity<LibraryView>),
     Episodes(Entity<EpisodesView>),
     Player(Entity<PlayerView>),
@@ -80,87 +109,167 @@ pub enum Screen {
 }
 
 pub struct Nagare {
-    shared: Shared,
+    pub(crate) shared: Shared,
     search: Entity<SearchView>,
-    screen: Screen,
+    pub(crate) history: History<Screen>,
+    pub(crate) nav: u64,
     host: Rc<Host>,
     gpui_hwnd: isize,
+    _subs: [Subscription; 4],
 }
 
 impl Nagare {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let dir = data_dir();
-        std::fs::create_dir_all(&dir).expect("criando %LOCALAPPDATA%\\Nagare");
-        let shared = Shared {
-            http: reqwest::Client::builder().timeout(Duration::from_secs(15)).build().expect("cliente HTTP"),
-            rt: Arc::new(tokio::runtime::Runtime::new().expect("runtime tokio")),
-            db: Arc::new(Db::open(&dir.join("nagare.db")).expect("abrindo nagare.db")),
-            engine: Arc::default(),
-            mpv: Arc::default(),
-        };
+    pub fn new(db: Arc<Db>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (dir, demo) = (data_dir(), demo_dir().is_some());
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().expect("cliente HTTP");
+        let rt = Arc::new(tokio::runtime::Runtime::new().expect("runtime tokio"));
+        let art = cx.new(|_| Art::new(http.clone(), rt.clone(), &dir));
+        let session = cx.new(|_| Session::new());
+        let shared = Shared { http, rt, db, engine: Arc::default(), mpv: Arc::default(), dir: dir.clone(), demo, session, art };
         let RawWindowHandle::Win32(h) = window.window_handle().expect("HWND da janela").as_raw() else {
             unreachable!("só Windows")
         };
         let host = Rc::new(Host::new(HWND(h.hwnd.get() as *mut _)).expect("janela do vídeo"));
-        start_backend(shared.clone(), host.hwnd().0 as isize, dir, window, cx);
+        if !demo {
+            start_backend(shared.clone(), host.hwnd().0 as isize, dir, window, cx);
+        }
+        shared.session.update(cx, |s, cx| s.open(&shared, window, cx));
+        shared.art.update(cx, |a, cx| a.sweep_disk(cx));
+        let _subs = [
+            cx.observe(&shared.session, |_, _, cx| cx.notify()),
+            cx.observe(&shared.art, |_, _, cx| cx.notify()),
+            cx.observe_window_bounds(window, |_, window, cx| fit_text(window, cx)),
+            // o ouvinte de tecla de um elemento só dispara com o foco dentro dele
+            cx.observe_keystrokes(|this, e, window, cx| this.shortcut(e, window, cx)),
+        ];
+        fit_text(window, cx);
         let root = cx.weak_entity();
         Nagare {
             search: cx.new(|cx| SearchView::new(shared.clone(), root, window, cx)),
             shared,
-            screen: Screen::Search,
+            history: History::new(Screen::Home),
+            nav: 0,
             host,
             gpui_hwnd: h.hwnd.get(),
+            _subs,
         }
     }
 
-    pub fn show_search(&mut self, cx: &mut Context<Self>) {
-        self.screen = Screen::Search;
+    fn go(&mut self, screen: Screen, cx: &mut Context<Self>) {
+        self.history.go(screen);
+        self.nav += 1;
         cx.notify();
     }
 
-    pub fn open_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh_list(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.history.current(), Screen::Home | Screen::Library(_)) {
+            let shared = self.shared.clone();
+            self.shared.session.update(cx, |s, cx| s.refresh_if_stale(&shared, window, cx));
+        }
+    }
+
+    pub fn go_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.history.current(), Screen::Home) {
+            self.go(Screen::Home, cx);
+            self.refresh_list(window, cx);
+        }
+    }
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_home(window, cx);
+        // o campo só existe depois do próximo desenho
+        let search = self.search.clone();
+        window.defer(cx, move |window, cx| search.update(cx, |s, cx| s.focus(window, cx)));
+    }
+
+    pub fn open_library(&mut self, status: Option<Status>, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.history.current(), Screen::Library(l) if l.read(cx).status() == status) {
+            return;
+        }
         let (shared, root) = (self.shared.clone(), cx.weak_entity());
-        self.screen = Screen::Library(cx.new(|cx| LibraryView::new(shared, root, window, cx)));
-        cx.notify();
+        let view = cx.new(|cx| LibraryView::new(shared, root, status, cx));
+        self.go(Screen::Library(view), cx);
+        self.refresh_list(window, cx);
     }
 
     pub fn open_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (shared, root) = (self.shared.clone(), cx.weak_entity());
-        self.screen = Screen::Groups(cx.new(|cx| GroupsView::new(shared, root, window, cx)));
-        cx.notify();
+        if !matches!(self.history.current(), Screen::Groups(_)) {
+            let shared = self.shared.clone();
+            let view = cx.new(|cx| GroupsView::new(shared, window, cx));
+            self.go(Screen::Groups(view), cx);
+        }
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (shared, root) = (self.shared.clone(), cx.weak_entity());
-        self.screen = Screen::Settings(cx.new(|cx| SettingsView::new(shared, root, window, cx)));
-        cx.notify();
+        if !matches!(self.history.current(), Screen::Settings(_)) {
+            let shared = self.shared.clone();
+            let view = cx.new(|cx| SettingsView::new(shared, window, cx));
+            self.go(Screen::Settings(view), cx);
+        }
     }
 
     pub fn open_episodes(&mut self, anime: Anime, window: &mut Window, cx: &mut Context<Self>) {
-        let library = match &self.screen {
-            Screen::Library(l) => Some(l.clone()),
-            _ => None,
-        };
         let (shared, root) = (self.shared.clone(), cx.weak_entity());
-        self.screen = Screen::Episodes(cx.new(|cx| EpisodesView::new(shared, root, anime, library, window, cx)));
-        cx.notify();
+        let view = cx.new(|cx| EpisodesView::new(shared, root, anime, window, cx));
+        self.go(Screen::Episodes(view), cx);
     }
 
-    /// Volta dos episódios pra lista da pessoa (ou pra busca, se não veio dela).
-    pub fn close_episodes(&mut self, library: Option<Entity<LibraryView>>, cx: &mut Context<Self>) {
-        self.screen = library.map_or(Screen::Search, Screen::Library);
-        cx.notify();
+    fn shortcut(&mut self, e: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // alguém já usou a tecla: o Esc que fecha um menu não sai da tela cheia
+        if e.action.is_some() {
+            return;
+        }
+        let (mods, fullscreen) = (e.keystroke.modifiers, window.is_fullscreen());
+        match e.keystroke.key.as_str() {
+            "left" if mods.alt => self.back(window, cx),
+            "k" if mods.control && self.player().is_none() => self.open_search(window, cx),
+            "f11" => self.set_fullscreen(!fullscreen, window, cx),
+            "escape" if fullscreen => self.set_fullscreen(false, window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
     }
 
-    /// Volta do player pra lista de episódios (ou pra busca, se não veio de uma).
-    pub fn close_player(&mut self, episodes: Option<Entity<EpisodesView>>, cx: &mut Context<Self>) {
-        self.screen = match episodes {
-            Some(e) => {
-                e.update(cx, |e, cx| e.refresh_watched(cx));
-                Screen::Episodes(e)
-            }
-            None => Screen::Search,
-        };
+    fn set_fullscreen(&self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shared.mpv.get().is_none() {
+            return window.toggle_fullscreen();
+        }
+        let mpv = self.shared.mpv.clone();
+        cx.background_executor()
+            .spawn(async move {
+                if let Some(mpv) = mpv.get() {
+                    mpv.set_fullscreen(on);
+                }
+            })
+            .detach();
+    }
+
+    fn player(&self) -> Option<Entity<PlayerView>> {
+        match self.history.current() {
+            Screen::Player(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // o player tem o próprio "Voltar" (para o mpv e salva o progresso), que acaba no `close_player`
+        if let Some(player) = self.player() {
+            window.defer(cx, move |window, cx| player.update(cx, |p, cx| p.back(window, cx)));
+        } else if self.history.back() {
+            self.nav += 1;
+            self.refresh_list(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn close_player(&mut self, cx: &mut Context<Self>) {
+        if self.player().is_none() || !self.history.back() {
+            return;
+        }
+        if let Screen::Episodes(e) = self.history.current() {
+            e.update(cx, |e, cx| e.refresh_watched(cx));
+        }
+        self.nav += 1;
         cx.notify();
     }
 
@@ -176,7 +285,7 @@ impl Nagare {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let episodes = match &self.screen {
+        let episodes = match self.history.current() {
             Screen::Episodes(e) => Some(e.clone()),
             _ => None,
         };
@@ -186,8 +295,7 @@ impl Nagare {
             p.start(idx, window, cx);
             p
         });
-        self.screen = Screen::Player(player);
-        cx.notify();
+        self.go(Screen::Player(player), cx);
     }
 
     /// O mpv (tecla f, duplo clique, uosc, Esc) pede tela cheia por `fullscreen`; quem muda a janela é o GPUI.
@@ -216,16 +324,7 @@ impl Nagare {
         let title = "[Debug] Teste - 01 (1080p)".to_string();
         let release = crate::release::parse(&title);
         let item = crate::nyaa::Item { title, torrent_url: url, ..Default::default() };
-        let anime = Anime {
-            id: 0,
-            title: "Teste".into(),
-            romaji: "Teste".into(),
-            english: None,
-            cover: String::new(),
-            episodes: Some(1),
-            next_airing: None,
-            upcoming: false,
-        };
+        let anime = Anime { title: "Teste".into(), romaji: "Teste".into(), episodes: Some(1), ..Default::default() };
         self.open_player(anime, 1, None, vec![Candidate { item, release }], Vec::new(), 0, false, window, cx);
     }
 }
@@ -239,7 +338,7 @@ fn start_backend(shared: Shared, host: isize, dir: PathBuf, window: &mut Window,
         let baixar = mpv_path.starts_with(&mpv_dir) && setup::needs_install(&mpv_dir);
         if baixar {
             let _ = this.update_in(cx, |_, window, cx| {
-                ui::toast_info("Baixando o player pela primeira vez (cerca de 70 MB). O app abre quando terminar.", window, cx);
+                ui::toast("Baixando o player pela primeira vez (cerca de 70 MB). O app abre quando terminar.", window, cx);
             });
         }
         let erro = cx
@@ -283,51 +382,67 @@ fn start_backend(shared: Shared, host: isize, dir: PathBuf, window: &mut Window,
     .detach();
 }
 
+fn fit_text(window: &mut Window, cx: &mut gpui::App) {
+    let size = theme::font_size(window.display(cx).map_or(1920., |d| f32::from(d.bounds().size.width)));
+    if Theme::global(cx).font_size != size {
+        Theme::global_mut(cx).font_size = size;
+        cx.refresh_windows();
+    }
+}
+
 impl Render for Nagare {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hwnd = self.gpui_hwnd;
-        let mpv = self.shared.mpv.clone();
-        let teclas = canvas(
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.shared.art.update(cx, |a, _| a.next_frame());
+        let p = Paleta::get(cx);
+        let (hwnd, demo) = (self.gpui_hwnd, self.shared.demo);
+        let root = cx.weak_entity();
+        let mouse_back = canvas(
             |_, _, _| {},
             move |_, _, window, _| {
-                window.on_key_event(move |e: &KeyDownEvent, phase, window, cx| {
-                    let key = e.keystroke.key.as_str();
-                    let fs = window.is_fullscreen();
-                    if phase != DispatchPhase::Bubble || !(key == "f11" || (key == "escape" && fs)) {
-                        return;
+                window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Bubble && e.button == MouseButton::Navigate(NavigationDirection::Back) {
+                        let _ = root.update(cx, |this, cx| this.back(window, cx));
                     }
-                    if mpv.get().is_none() {
-                        return window.toggle_fullscreen();
-                    }
-                    let mpv = mpv.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Some(mpv) = mpv.get() {
-                                mpv.set_fullscreen(!fs);
-                            }
-                        })
-                        .detach();
                 });
             },
         )
         .absolute();
+        let content = match self.history.current() {
+            Screen::Home => self.search.clone().into_any_element(),
+            Screen::Library(l) => l.clone().into_any_element(),
+            Screen::Episodes(e) => e.clone().into_any_element(),
+            Screen::Player(p) => p.clone().into_any_element(),
+            Screen::Groups(g) => g.clone().into_any_element(),
+            Screen::Settings(s) => s.clone().into_any_element(),
+        };
+        let player = self.player().is_some();
+        let body = if player {
+            div().flex_1().min_h_0().child(content)
+        } else {
+            let panel = shape::surface(rems(0.75), p.painel, p.contorno, None)
+                .size_full()
+                // o GPUI só recorta em retângulo: o canto do conteúdo fica por conta do recuo das telas
+                .child(div().relative().size_full().overflow_hidden().rounded(rems(0.75)).child(content));
+            div().flex_1().min_h_0().mx(rems(0.5)).mb(rems(0.5)).child(panel)
+        };
+        let bar = (!player).then(|| self.render_bar(window, cx));
         div()
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
+            .flex()
+            .flex_col()
+            .bg(p.moldura)
+            .text_color(p.texto)
             // Clicar no GPUI não tira o foco Win32 do mpv sozinho: o teclado volta pra janela do GPUI.
             // (Clique no vídeo cai no host, que dá o foco ao mpv.)
-            .capture_any_mouse_down(move |_, _, _| unsafe {
-                let _ = SetFocus(Some(HWND(hwnd as *mut _)));
+            .capture_any_mouse_down(move |_, _, _| {
+                if !demo {
+                    unsafe {
+                        let _ = SetFocus(Some(HWND(hwnd as *mut _)));
+                    }
+                }
             })
-            .child(teclas)
-            .child(match &self.screen {
-                Screen::Search => self.search.clone().into_any_element(),
-                Screen::Library(l) => l.clone().into_any_element(),
-                Screen::Episodes(e) => e.clone().into_any_element(),
-                Screen::Player(p) => p.clone().into_any_element(),
-                Screen::Groups(g) => g.clone().into_any_element(),
-                Screen::Settings(s) => s.clone().into_any_element(),
-            })
+            .child(mouse_back)
+            .children(bar)
+            .child(body)
     }
 }

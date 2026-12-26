@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context as _, bail};
-use gpui::{Bounds, Context, Entity, Pixels, SharedString, Task, WeakEntity, Window, canvas, div, prelude::*, px};
+use gpui::{Bounds, Context, Entity, Pixels, SharedString, Task, WeakEntity, Window, canvas, div, prelude::*, rems};
 use gpui_component::{
     ActiveTheme as _,
     button::{Button, ButtonVariants as _},
@@ -23,10 +23,14 @@ use crate::{
     nyaa::Candidate,
     player::{host::Host, mpv::MpvEvent},
     torrent::{Engine, NeedFile, Stats},
-    ui::{self, episodes::EpisodesView, episodes::{display_order, release_row}},
+    ui::{
+        self,
+        episodes::{EpisodesView, display_order, release_row},
+        shell,
+        theme::Paleta,
+    },
 };
 
-const BAR_HEIGHT: f32 = 40.;
 const PT_LANGS: &[&str] = &["por", "pt", "pt-br", "ptb", "pob"];
 const NO_SEEDERS: &str = "Sem seeders agora. Escolha outro release.";
 /// Sem byte novo por esse tempo (0 seeders ou peers que conectam e não mandam nada): só avisa.
@@ -445,14 +449,13 @@ impl PlayerView {
             .detach();
     }
 
-    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.task = None;
         self.host.show(false);
         self.save_progress(window, cx);
         self.playing = None;
         self.stop_mpv(false, cx);
-        let episodes = self.episodes.clone();
-        let _ = self.root.update(cx, |root, cx| root.close_player(episodes, cx));
+        let _ = self.root.update(cx, |root, cx| root.close_player(cx));
     }
 
     fn next_episode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -490,29 +493,35 @@ impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let has_next = self.ended && self.episodes.is_some() && self.episode < self.anime.available();
+        // o que é clicável precisa de `occlude` pra não arrastar a janela
+        let over_drag = |b: Button| div().occlude().child(b);
+        let fullscreen = window.is_fullscreen();
         let bar = div()
-            .h(px(BAR_HEIGHT))
+            .relative()
+            .h(rems(3.5))
             .flex_none()
             .flex()
             .items_center()
             .gap_3()
             .px_2()
-            .bg(t.secondary)
-            .child(Button::new("voltar").ghost().label("Voltar").on_click(cx.listener(|this, _, window, cx| this.back(window, cx))))
-            .child(div().flex_1().text_ellipsis().child(self.title()))
+            .bg(Paleta::get(cx).moldura)
+            .child(shell::drag_area())
+            .child(over_drag(Button::new("voltar").ghost().label("Voltar").on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))))
+            .child(div().flex_1().min_w_0().text_ellipsis().child(self.title()))
             .children(self.status.clone().map(|s| div().text_sm().text_color(t.warning).child(s)))
             .child(div().text_sm().text_color(t.muted_foreground).child(self.info()))
             .when(self.releases.len() > 1 || !self.other_seasons.is_empty() || self.status.is_some() || self.choices.is_some(), |d| {
-                d.child(Button::new("trocar").ghost().label("Trocar release").on_click(cx.listener(|this, _, _, cx| {
+                d.child(over_drag(Button::new("trocar").ghost().label("Trocar release").on_click(cx.listener(|this, _, _, cx| {
                     let p = !this.picking;
                     this.set_picking(p, cx);
-                })))
+                }))))
             })
             .when(has_next, |d| {
-                d.child(Button::new("proximo").primary().label("Próximo episódio").on_click(
+                d.child(over_drag(Button::new("proximo").primary().label("Próximo episódio").on_click(
                     cx.listener(|this, _, window, cx| this.next_episode(window, cx)),
-                ))
-            });
+                )))
+            })
+            .when(!fullscreen, |d| d.child(shell::window_buttons(window, cx)));
         let body = if self.picking {
             let rows = display_order(&self.releases).into_iter().map(|i| {
                 div()
@@ -590,7 +599,7 @@ impl Render for PlayerView {
                 .into_any_element()
         };
         let video = !self.picking && self.choices.is_none();
-        div().size_full().flex().flex_col().when(!(video && window.is_fullscreen()), |d| d.child(bar)).child(body)
+        div().size_full().flex().flex_col().when(!(video && fullscreen), |d| d.child(bar)).child(body)
     }
 }
 

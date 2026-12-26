@@ -1,0 +1,138 @@
+use gpui::{
+    App, Bounds, Div, ElementId, HitboxBehavior, Hsla, PathBuilder, Pixels, Point, Rems, SharedString, canvas, div, point,
+    prelude::*, px, rems, transparent_black, white,
+};
+use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+
+use super::theme::Paleta;
+
+const APPLE: [[f32; 2]; 10] = [
+    [1.528_664_8, 0.],
+    [1.088_493, 0.],
+    [0.868_406_94, 0.],
+    [0.631_493_8, 0.074_911_39],
+    [0.372_823_83, 0.169_059_56],
+    [0.169_059_56, 0.372_823_83],
+    [0.074_911_39, 0.631_493_8],
+    [0., 0.868_406_94],
+    [0., 1.088_493],
+    [0., 1.528_664_8],
+];
+
+/// Passado disso as curvas de dois cantos se cruzam.
+fn limit_radius(r: f32, w: f32, h: f32) -> f32 {
+    r.min(w.min(h) / 2. / APPLE[0][0]).max(0.)
+}
+
+fn squircle(b: Bounds<Pixels>, r: f32, mut p: PathBuilder) -> Option<gpui::Path<Pixels>> {
+    let (x, y, w, h) = (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height));
+    let r = limit_radius(r, w, h);
+    let at = |c: usize, i: usize| -> Point<Pixels> {
+        let i = if c % 2 == 1 { i } else { 9 - i };
+        let (dx, dy) = (APPLE[i][0] * r, APPLE[i][1] * r);
+        match c {
+            0 => point(px(x + dx), px(y + dy)),
+            1 => point(px(x + w - dx), px(y + dy)),
+            2 => point(px(x + w - dx), px(y + h - dy)),
+            _ => point(px(x + dx), px(y + h - dy)),
+        }
+    };
+    p.move_to(at(0, 0));
+    for c in 0..4 {
+        p.line_to(at(c, 0));
+        for k in [1, 4, 7] {
+            p.cubic_bezier_to(at(c, k + 2), at(c, k), at(c, k + 1));
+        }
+    }
+    p.close();
+    p.build().ok()
+}
+
+pub fn surface(radius: Rems, color: Hsla, outline: Hsla, hover: Option<Hsla>) -> Div {
+    let paint = canvas(
+        |b, window, _| window.insert_hitbox(b, HitboxBehavior::Normal),
+        move |b, hitbox, window, _| {
+            let r = f32::from(radius.to_pixels(window.rem_size()));
+            let color = hover.filter(|_| hitbox.is_hovered(window)).unwrap_or(color);
+            if let Some(path) = squircle(b, r, PathBuilder::fill()) {
+                window.paint_path(path, color);
+            }
+            if outline.a > 0. {
+                let inner = Bounds::from_corners(b.origin + point(px(0.5), px(0.5)), b.bottom_right() - point(px(0.5), px(0.5)));
+                if let Some(path) = squircle(inner, r, PathBuilder::stroke(px(1.))) {
+                    window.paint_path(path, outline);
+                }
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+    // O hover vazio faz o GPUI redesenhar quando o mouse entra e sai.
+    div().relative().when(hover.is_some(), |d| d.hover(|s| s)).child(paint)
+}
+
+fn capsule(id: impl Into<ElementId>, color: Hsla, text: Hsla, hover: Hsla, cx: &App) -> Button {
+    let variant = ButtonCustomVariant::new(cx).color(color).foreground(text).hover(hover).active(hover);
+    // o componente pinta a cor de repouso de uma variante própria a 20%: o `bg` devolve a cor cheia
+    Button::new(id).custom(variant).bg(color).rounded(px(999.)).h(rems(2.25)).px(rems(1.125)).font_weight(gpui::FontWeight::SEMIBOLD)
+}
+
+pub fn primary(id: impl Into<ElementId>, cx: &App) -> Button {
+    let p = Paleta::get(cx);
+    capsule(id, p.texto, p.escuro, white(), cx)
+}
+
+pub fn button(id: impl Into<ElementId>, cx: &App) -> Button {
+    capsule(id, white().opacity(0.1), Paleta::get(cx).texto, white().opacity(0.17), cx)
+}
+
+pub fn ghost(id: impl Into<ElementId>, cx: &App) -> Button {
+    capsule(id, transparent_black(), Paleta::get(cx).suave, white().opacity(0.08), cx)
+}
+
+pub fn tab(id: impl Into<ElementId>, current: bool, cx: &App) -> Button {
+    let p = Paleta::get(cx);
+    let (color, text, hover) = if current { (p.alto, p.texto, p.alto) } else { (transparent_black(), p.suave, p.cartao) };
+    capsule(id, color, text, hover, cx).px(rems(1.))
+}
+
+#[allow(dead_code)] // parte 2: filtros
+pub fn chip(id: impl Into<ElementId>, active: bool, cx: &App) -> Button {
+    let p = Paleta::get(cx);
+    let (color, text, hover) = if active { (p.acento_fraco, p.acento, p.acento_fraco) } else { (p.cartao, p.suave, p.alto) };
+    capsule(id, color, text, hover, cx)
+}
+
+pub fn icon_button(id: impl Into<ElementId>, icon: &str, cx: &App) -> Button {
+    let p = Paleta::get(cx);
+    capsule(id, transparent_black(), p.suave, p.cartao, cx).icon(super::icon(icon)).size(rems(2.25)).px_0()
+}
+
+#[allow(dead_code)] // partes 2 e 3: "Novo", "Visto"
+pub fn badge(text: impl Into<SharedString>, new: bool, cx: &App) -> Div {
+    let p = Paleta::get(cx);
+    let (color, fg) = if new { (p.acento_fraco, p.acento) } else { (white().opacity(0.09), p.suave) };
+    div()
+        .px(rems(0.625))
+        .py(rems(0.1875))
+        .rounded(px(999.))
+        .bg(color)
+        .text_color(fg)
+        .text_size(rems(0.875))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raio_cabe_no_menor_lado() {
+        assert_eq!(limit_radius(20., 300., 140.), 20.);
+        let r = limit_radius(100., 300., 40.);
+        assert!((r - 40. / 2. / 1.528_664_8).abs() < 1e-4);
+        assert!(r * APPLE[0][0] * 2. <= 40.001);
+        assert_eq!(limit_radius(10., 0., 40.), 0.);
+    }
+}

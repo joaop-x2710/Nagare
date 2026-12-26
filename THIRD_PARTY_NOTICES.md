@@ -8,6 +8,16 @@ Todas as crates vêm do crates.io, nas versões fixas do `Cargo.lock`. A licenç
 
 Quem distribuir um binário compilado deve incluir os textos de licença e os avisos de copyright dessas crates (por exemplo gerados com `cargo about`).
 
+## Fontes e ícones embutidos no executável
+
+| Componente | Licença |
+|---|---|
+| Figtree (400, 500, 600 e 700) | SIL Open Font License 1.1, em `assets/fonts/Figtree-OFL.txt` |
+| M PLUS Rounded 1c (800) | SIL Open Font License 1.1, em `assets/fonts/MPLUSRounded1c-OFL.txt` |
+| Lucide (ícones, pela crate `gpui-kit-assets`) | ISC (lucide.dev) |
+
+Quem distribuir um binário compilado deve incluir os dois textos da OFL e o aviso do Lucide.
+
 ## Baixado na máquina do usuário (primeira abertura do app e `scripts/setup-mpv.ps1`)
 
 Nada abaixo está neste repositório nem é redistribuído por ele. O app e o script baixam direto da origem (GitHub), em versão fixa, e montam a pasta `mpv\`. O mpv tem o SHA-256 conferido. O mpv-anime-build é fixado pelo commit:

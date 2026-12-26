@@ -3,7 +3,7 @@ use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use crate::meta::{Anime, Media};
+use crate::meta::{Anime, FuzzyDate, Media, media_fields};
 
 const CLIENT_ID: u32 = 61612;
 
@@ -58,9 +58,10 @@ pub struct AnimeStats {
     pub mean_score: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Status {
+    #[default]
     Current,
     Planning,
     Completed,
@@ -84,15 +85,8 @@ impl Status {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-pub struct StartDate {
-    pub year: Option<i32>,
-    pub month: Option<u32>,
-    pub day: Option<u32>,
-}
-
 /// O que a pessoa tem na lista para um anime.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ListEntry {
     pub status: Status,
     pub progress: u32,
@@ -141,11 +135,17 @@ pub fn raw_score(score: Option<f64>) -> u8 {
     score.map_or(0, |s| (s * 10.0).round() as u8)
 }
 
+#[derive(Default)]
+#[allow(dead_code)] // as telas da parte 2 leem os campos novos
 pub struct Entry {
     pub anime: Anime,
     pub list: ListEntry,
-    /// Só de anime que ainda não estreou.
-    pub premiere: Option<StartDate>,
+    pub notes: Option<String>,
+    /// Segundos Unix.
+    pub updated_at: i64,
+    pub added_at: i64,
+    pub started: Option<FuzzyDate>,
+    pub completed: Option<FuzzyDate>,
 }
 
 pub enum AuthError {
@@ -182,10 +182,16 @@ struct List {
     entries: Vec<RawEntry>,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct RawEntry {
     #[serde(flatten)]
     list: RawListEntry,
-    media: Option<ListMedia>,
+    notes: Option<String>,
+    updated_at: Option<i64>,
+    created_at: Option<i64>,
+    started_at: Option<FuzzyDate>,
+    completed_at: Option<FuzzyDate>,
+    media: Option<Media>,
 }
 #[derive(Deserialize)]
 struct RawListEntry {
@@ -215,14 +221,6 @@ struct SaveData {
     #[serde(rename = "SaveMediaListEntry")]
     saved: Option<RawListEntry>,
 }
-#[derive(Deserialize)]
-struct ListMedia {
-    #[serde(rename = "startDate")]
-    start_date: Option<StartDate>,
-    #[serde(flatten)]
-    media: Media,
-}
-
 fn unexpected(status: u16) -> AuthError {
     AuthError::Other(format!("O AniList não respondeu como esperado (HTTP {status})."))
 }
@@ -242,12 +240,12 @@ fn parse_data<T: DeserializeOwned>(status: u16, body: &str) -> Result<T, AuthErr
     }
 }
 
-fn parse_viewer(status: u16, body: &str) -> Result<Viewer, AuthError> {
+pub(crate) fn parse_viewer(status: u16, body: &str) -> Result<Viewer, AuthError> {
     parse_data::<ViewerData>(status, body)?.viewer.ok_or_else(|| unexpected(status))
 }
 
 /// O mesmo anime pode vir em mais de uma lista (as personalizadas): vale a primeira entrada.
-fn parse_list(status: u16, body: &str) -> Result<Vec<Entry>, AuthError> {
+pub(crate) fn parse_list(status: u16, body: &str) -> Result<Vec<Entry>, AuthError> {
     let collection = parse_data::<ListData>(status, body)?.collection.ok_or_else(|| unexpected(status))?;
     let mut seen = HashSet::new();
     Ok(collection
@@ -255,10 +253,16 @@ fn parse_list(status: u16, body: &str) -> Result<Vec<Entry>, AuthError> {
         .into_iter()
         .flat_map(|l| l.entries)
         .filter_map(|e| {
-            let (list, m) = (e.list.entry()?, e.media?);
-            let anime = Anime::from(m.media);
-            let premiere = m.start_date.filter(|_| anime.upcoming);
-            Some(Entry { anime, list, premiere })
+            let (list, anime) = (e.list.entry()?, Anime::from(e.media?));
+            Some(Entry {
+                anime,
+                list,
+                notes: e.notes.filter(|n| !n.trim().is_empty()),
+                updated_at: e.updated_at.unwrap_or(0),
+                added_at: e.created_at.unwrap_or(0),
+                started: e.started_at.filter(|d| d.year.is_some()),
+                completed: e.completed_at.filter(|d| d.year.is_some()),
+            })
         })
         .filter(|e| seen.insert(e.anime.id))
         .collect())
@@ -306,7 +310,11 @@ async fn post(http: &reqwest::Client, token: &Token, body: serde_json::Value) ->
 
 const VIEWER_QUERY: &str = "query{Viewer{id name avatar{medium} statistics{anime{count episodesWatched minutesWatched meanScore}}}}";
 
-const LIST_QUERY: &str = "query($id:Int){MediaListCollection(userId:$id,type:ANIME,sort:UPDATED_TIME_DESC){lists{entries{status progress score(format:POINT_10_DECIMAL) media{id title{romaji english} episodes status startDate{year month day} nextAiringEpisode{episode airingAt} coverImage{medium}}}}}}";
+const LIST_QUERY: &str = concat!(
+    "query($id:Int){MediaListCollection(userId:$id,type:ANIME,sort:UPDATED_TIME_DESC){lists{entries{status progress score(format:POINT_10_DECIMAL) notes updatedAt createdAt startedAt{year month day} completedAt{year month day} media{",
+    media_fields!(),
+    "}}}}}"
+);
 
 const ENTRY_QUERY: &str = "query($id:Int){Media(id:$id,type:ANIME){mediaListEntry{status progress score(format:POINT_10_DECIMAL)}}}";
 
@@ -330,9 +338,12 @@ pub async fn viewer(http: &reqwest::Client, token: &Token) -> Result<Viewer, Aut
     parse_viewer(status, &text)
 }
 
-pub async fn list(http: &reqwest::Client, token: &Token, user_id: i64) -> Result<Vec<Entry>, AuthError> {
-    let (status, text) = post(http, token, serde_json::json!({ "query": LIST_QUERY, "variables": { "id": user_id } })).await?;
-    parse_list(status, &text)
+pub async fn account(http: &reqwest::Client, token: &Token) -> Result<(Viewer, Vec<Entry>, [String; 2]), AuthError> {
+    let (status, viewer_text) = post(http, token, serde_json::json!({ "query": VIEWER_QUERY })).await?;
+    let viewer = parse_viewer(status, &viewer_text)?;
+    let (status, list_text) = post(http, token, serde_json::json!({ "query": LIST_QUERY, "variables": { "id": viewer.id } })).await?;
+    let entries = parse_list(status, &list_text)?;
+    Ok((viewer, entries, [viewer_text, list_text]))
 }
 
 #[cfg(test)]
@@ -368,7 +379,7 @@ mod tests {
     }
 
     fn list_item(id: i64, status: &str) -> String {
-        format!(r#"{{"status":{status},"progress":2,"score":0,"media":{{"id":{id},"title":{{"romaji":"A{id}","english":null}},"episodes":12,"status":"RELEASING","startDate":{{"year":2026,"month":1,"day":1}},"nextAiringEpisode":null,"coverImage":{{"medium":"u{id}"}}}}}}"#)
+        format!(r#"{{"status":{status},"progress":2,"score":0,"media":{{"id":{id},"title":{{"romaji":"A{id}","english":null}},"episodes":12,"status":"RELEASING","startDate":{{"year":2026,"month":1,"day":1}},"nextAiringEpisode":null,"coverImage":{{"large":"u{id}"}}}}}}"#)
     }
 
     fn collection(lists: &[(&str, &str, Vec<String>)]) -> String {
@@ -409,18 +420,37 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!((list[0].anime.id, list[0].list.status, list[0].list.progress), (2, Status::Dropped, 2));
         assert_eq!((list[0].anime.cover.as_str(), list[0].anime.episodes), ("u2", Some(12)));
-        assert_eq!((list[0].list.score, list[0].premiere), (None, None));
+        assert_eq!((list[0].list.score, list[0].anime.upcoming), (None, false));
     }
 
     #[test]
     fn proximo_episodio_e_estreia_parcial_chegam() {
         let body = r#"{"data":{"MediaListCollection":{"lists":[{"entries":[
-            {"status":"PLANNING","progress":0,"score":8.5,"media":{"id":1,"title":{"romaji":"A","english":"B"},"episodes":null,"status":"NOT_YET_RELEASED","startDate":{"year":2027,"month":1,"day":null},"nextAiringEpisode":{"episode":1,"airingAt":1798300800},"coverImage":{"medium":"u"}}}]}]}}}"#;
+            {"status":"PLANNING","progress":0,"score":8.5,"media":{"id":1,"title":{"romaji":"A","english":"B"},"episodes":null,"status":"NOT_YET_RELEASED","startDate":{"year":2027,"month":1,"day":null},"nextAiringEpisode":{"episode":1,"airingAt":1798300800},"coverImage":{"large":"u"}}}]}]}}}"#;
         let list = entries(body);
-        assert_eq!(list[0].premiere, Some(StartDate { year: Some(2027), month: Some(1), day: None }));
+        assert_eq!(list[0].anime.start, Some(FuzzyDate { year: Some(2027), month: Some(1), day: None }));
         assert_eq!(list[0].anime.next_airing, Some(crate::meta::Airing { episode: 1, airing_at: 1798300800 }));
         assert_eq!((list[0].anime.title.as_str(), list[0].list.score), ("B", Some(8.5)));
         assert!(list[0].anime.upcoming);
+    }
+
+    #[test]
+    fn campos_nulos_nao_derrubam_a_lista_e_tag_adulta_sai() {
+        let body = r##"{"data":{"MediaListCollection":{"lists":[{"entries":[
+            {"status":"CURRENT","progress":null,"score":null,"notes":null,"updatedAt":null,"createdAt":null,"startedAt":null,"completedAt":{"year":null,"month":null,"day":null},
+             "media":{"id":1,"title":{"romaji":null,"english":null},"synonyms":[null,"b"],"format":null,"status":null,"episodes":null,"duration":null,"genres":null,"tags":null,"countryOfOrigin":null,"startDate":null,"nextAiringEpisode":null,"coverImage":null,"studios":{"nodes":null}}},
+            {"status":"PAUSED","progress":3,"score":6,"notes":"vale\nrever","updatedAt":20,"createdAt":10,"startedAt":{"year":2026,"month":1,"day":2},
+             "media":{"id":2,"title":null,"tags":[null,{"name":"Food","rank":99,"isMediaSpoiler":true},{"name":"X","rank":80,"isAdult":true},{"name":null}],"genres":["Comedy",null],"coverImage":{"extraLarge":"xl","large":"l","color":"#aabbcc"},"studios":{"nodes":[{"name":"J.C.Staff"}]}}}]}]}}}"##;
+        let list = entries(body);
+        assert_eq!(list.len(), 2);
+        assert_eq!((list[0].list.progress, list[0].updated_at, list[0].completed), (0, 0, None));
+        assert_eq!(list[0].anime.synonyms, ["b"]);
+        assert_eq!(list[1].notes.as_deref(), Some("vale\nrever"));
+        assert_eq!((list[1].updated_at, list[1].added_at), (20, 10));
+        let a = &list[1].anime;
+        assert_eq!(a.tags, [crate::meta::Tag { name: "Food".into(), rank: 99, spoiler: true }]);
+        assert_eq!((a.cover.as_str(), a.cover_medium.as_str(), a.color.as_deref()), ("xl", "l", Some("#aabbcc")));
+        assert_eq!((a.genres.as_slice(), a.studio.as_deref()), (["Comedy".to_string()].as_slice(), Some("J.C.Staff")));
     }
 
     #[test]

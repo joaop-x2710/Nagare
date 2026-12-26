@@ -1,13 +1,13 @@
-use gpui::{Context, Entity, Subscription, WeakEntity, Window, div, prelude::*, px};
+use gpui::{Context, Entity, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _,
-    button::{Button, ButtonVariants as _},
+    button::Button,
     input::{Input, InputEvent, InputState},
     switch::Switch,
 };
 
 use crate::{
-    app::{Nagare, Shared},
+    app::Shared,
     cache,
     ui::{self, account::AccountView},
 };
@@ -15,14 +15,13 @@ use crate::{
 pub struct SettingsView {
     account: Entity<AccountView>,
     shared: Shared,
-    root: WeakEntity<Nagare>,
     input: Entity<InputState>,
     allow_upload: bool,
     _sub: Subscription,
 }
 
 impl SettingsView {
-    pub fn new(shared: Shared, root: WeakEntity<Nagare>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(shared: Shared, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let gb = shared.db.cache_cap_gb().to_string();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(gb));
         let _sub = cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
@@ -32,7 +31,7 @@ impl SettingsView {
         });
         let allow_upload = shared.db.allow_upload();
         let account = cx.new(|cx| AccountView::new(shared.clone(), window, cx));
-        SettingsView { account, shared, root, input, allow_upload, _sub }
+        SettingsView { account, shared, input, allow_upload, _sub }
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -55,7 +54,7 @@ impl SettingsView {
             .spawn(cx, async move |cx| {
                 let res = saved.await;
                 let _ = cx.update(|window, cx| match res {
-                    Ok(()) => ui::toast_ok(format!("Teto salvo: {gb} GB."), window, cx),
+                    Ok(()) => ui::toast(format!("Teto salvo: {gb} GB."), window, cx),
                     Err(e) => ui::toast(format!("Não consegui salvar o teto: {e}"), window, cx),
                 });
             })
@@ -70,7 +69,7 @@ impl SettingsView {
             .spawn(cx, async move |cx| {
                 let res = saved.await;
                 let _ = cx.update(|window, cx| match res {
-                    Ok(()) => ui::toast_ok("Salvo. Vale na próxima abertura.", window, cx),
+                    Ok(()) => ui::toast("Salvo. Vale na próxima abertura.", window, cx),
                     Err(e) => ui::toast(format!("Não consegui salvar: {e}"), window, cx),
                 });
             })
@@ -88,16 +87,7 @@ impl Render for SettingsView {
             .flex_col()
             .gap_4()
             .p_6()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(Button::new("voltar").ghost().label("Voltar").on_click(cx.listener(|this, _, _, cx| {
-                        let _ = this.root.update(cx, |root, cx| root.show_search(cx));
-                    })))
-                    .child(div().text_xl().child("Configurações")),
-            )
+            .child(div().text_xl().child("Configurações"))
             .child(self.account.clone())
             .child(
                 div()

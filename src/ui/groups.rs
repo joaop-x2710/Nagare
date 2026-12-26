@@ -1,33 +1,30 @@
-use gpui::{Context, Entity, Subscription, WeakEntity, Window, div, prelude::*, px};
+use gpui::{Context, Entity, ScrollHandle, Subscription, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _, Disableable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
 
-use crate::{
-    app::{Nagare, Shared},
-    ui,
-};
+use crate::{app::Shared, ui};
 
 /// Grupos liberados, em ordem de preferência. Só deles o Nagare baixa sem perguntar.
 pub struct GroupsView {
     shared: Shared,
-    root: WeakEntity<Nagare>,
+    scroll: ScrollHandle,
     groups: Vec<String>,
     input: Entity<InputState>,
     _sub: Subscription,
 }
 
 impl GroupsView {
-    pub fn new(shared: Shared, root: WeakEntity<Nagare>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(shared: Shared, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Adicionar grupo"));
         let _sub = cx.subscribe_in(&input, window, |this, _, ev, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.add(window, cx);
             }
         });
-        GroupsView { groups: shared.db.groups(), shared, root, input, _sub }
+        GroupsView { groups: shared.db.groups(), shared, scroll: ScrollHandle::new(), input, _sub }
     }
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -96,16 +93,7 @@ impl Render for GroupsView {
             .flex_col()
             .gap_4()
             .p_6()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(Button::new("voltar").ghost().label("Voltar").on_click(cx.listener(|this, _, _, cx| {
-                        let _ = this.root.update(cx, |root, cx| root.show_search(cx));
-                    })))
-                    .child(div().text_xl().child("Grupos liberados")),
-            )
+            .child(div().text_xl().child("Grupos liberados"))
             .child(
                 div()
                     .text_sm()
@@ -119,7 +107,7 @@ impl Render for GroupsView {
                     .child(div().w(px(320.)).child(Input::new(&self.input)))
                     .child(Button::new("adicionar").label("Adicionar").on_click(cx.listener(|this, _, window, cx| this.add(window, cx)))),
             )
-            .child(div().id("grupos").flex_1().overflow_y_scroll().children(rows).when(empty, |d| {
+            .child(div().id("grupos").flex_1().overflow_y_scroll().track_scroll(&self.scroll).children(rows).when(empty, |d| {
                 d.child(div().text_color(muted_fg).child(
                     "Nenhum grupo liberado. Adicione o grupo de release que você quer seguir; o Nagare só baixa sozinho dos grupos desta lista.",
                 ))

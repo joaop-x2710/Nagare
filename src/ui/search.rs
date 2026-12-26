@@ -1,23 +1,15 @@
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::time::Duration;
 
-use gpui::{
-    Context, Entity, ObjectFit, RenderImage, SharedString, Subscription, Task, WeakEntity, Window, div, img,
-    prelude::*, px,
-};
+use gpui::{Context, Entity, ScrollHandle, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, rems};
 use gpui_component::{
     ActiveTheme as _,
-    button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
 
 use crate::{
     app::{Nagare, Shared},
     meta::Anime,
-    ui,
+    ui::{art, theme},
 };
 
 pub struct SearchView {
@@ -25,9 +17,7 @@ pub struct SearchView {
     root: WeakEntity<Nagare>,
     input: Entity<InputState>,
     results: Vec<Anime>,
-    /// Capas já decodificadas, só as da busca atual. O GPUI não guarda cópia de `RenderImage`
-    /// (só o sprite no atlas), então soltar daqui + `drop_image` libera tudo.
-    covers: HashMap<String, Arc<RenderImage>>,
+    scroll: ScrollHandle,
     status: Option<SharedString>,
     // Trocar a tarefa cancela a anterior: é o debounce e descarta resposta de busca velha.
     pending: Option<Task<()>>,
@@ -43,35 +33,33 @@ impl SearchView {
                 this.search(q, window, cx);
             }
         });
-        SearchView { shared, root, input, results: Vec::new(), covers: HashMap::new(), status: None, pending: None, _sub }
+        SearchView { shared, root, input, results: Vec::new(), scroll: ScrollHandle::new(), status: None, pending: None, _sub }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| i.focus(window, cx));
     }
 
     fn search(&mut self, q: String, window: &mut Window, cx: &mut Context<Self>) {
         if q.is_empty() {
             self.pending = None;
             self.results.clear();
-            for (_, cover) in self.covers.drain() {
-                cx.drop_image(cover, Some(window));
-            }
             self.status = None;
             cx.notify();
             return;
         }
         let shared = self.shared.clone();
+        // a demonstração guarda 2,5 s entre pedidos ao AniList
+        let wait = Duration::from_millis(if shared.demo { 2500 } else { 400 });
         self.pending = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(Duration::from_millis(400)).await;
+            cx.background_executor().timer(wait).await;
             let http = shared.http.clone();
             let r = shared.net(async move { crate::meta::search_anime(&http, &q).await }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = this.update(cx, |this, cx| {
                 match r {
                     Ok(list) => {
                         this.status = list.is_empty().then(|| "Nada encontrado.".into());
-                        let keep: HashSet<&str> = list.iter().map(|a| a.cover.as_str()).collect();
-                        for (_, cover) in this.covers.extract_if(|url, _| !keep.contains(url.as_str())) {
-                            cx.drop_image(cover, Some(window));
-                        }
                         this.results = list;
-                        this.load_covers(cx);
                     }
                     Err(e) => this.status = Some(e.to_string().into()),
                 }
@@ -80,84 +68,48 @@ impl SearchView {
         }));
     }
 
-    fn load_covers(&mut self, cx: &mut Context<Self>) {
-        for a in &self.results {
-            if a.cover.is_empty() || self.covers.contains_key(&a.cover) {
-                continue;
-            }
-            let cover = ui::fetch_cover(&self.shared, a.cover.clone(), cx);
-            let url = a.cover.clone();
-            cx.spawn(async move |this, cx| {
-                // Se falhar, o card fica só com o fundo.
-                let Some(image) = cover.await else { return };
-                let _ = this.update(cx, |this, cx| {
-                    // chegou depois de uma busca nova: não fica guardada
-                    if this.results.iter().any(|a| a.cover == url) {
-                        this.covers.insert(url, image);
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
-        }
-    }
 }
 
 impl Render for SearchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = cx.theme().muted;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted_fg = cx.theme().muted_foreground;
-        let cards = self.results.iter().enumerate().map(|(i, a)| {
-            let cover = self.covers.get(&a.cover).cloned();
-            div()
-                .id(("anime", i))
-                .w(px(160.))
-                .flex()
-                .flex_col()
-                .gap_2()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let Some(anime) = this.results.get(i).cloned() else { return };
-                    let _ = this.root.update(cx, |root, cx| root.open_episodes(anime, window, cx));
-                }))
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(226.))
-                        .rounded_md()
-                        .overflow_hidden()
-                        .bg(muted)
-                        .children(cover.map(|c| img(c).size_full().object_fit(ObjectFit::Cover))),
-                )
-                .child(div().text_sm().line_clamp(2).child(a.title.clone()))
-        });
+        let art = self.shared.art.clone();
+        let cards: Vec<_> = self
+            .results
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let color = theme::tinta(a.color.as_deref());
+                let cover = art::picture(&art, &a.cover, color, rems(10.), rems(14.), rems(0.875), window, cx);
+                div()
+                    .id(("anime", i))
+                    .w(rems(10.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(anime) = this.results.get(i).cloned() else { return };
+                        let _ = this.root.update(cx, |root, cx| root.open_episodes(anime, window, cx));
+                    }))
+                    .child(cover)
+                    .child(div().text_sm().line_clamp(2).child(a.title.clone()))
+            })
+            .collect();
         div()
             .size_full()
             .flex()
             .flex_col()
             .gap_4()
             .p_6()
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(div().w(px(480.)).child(Input::new(&self.input).cleanable(true)))
-                    .child(Button::new("lista").ghost().label("Minha lista").on_click(cx.listener(|this, _, window, cx| {
-                        let _ = this.root.update(cx, |root, cx| root.open_library(window, cx));
-                    })))
-                    .child(Button::new("grupos").ghost().label("Grupos").on_click(cx.listener(|this, _, window, cx| {
-                        let _ = this.root.update(cx, |root, cx| root.open_groups(window, cx));
-                    })))
-                    .child(Button::new("config").ghost().label("Configurações").on_click(cx.listener(|this, _, window, cx| {
-                        let _ = this.root.update(cx, |root, cx| root.open_settings(window, cx));
-                    }))),
-            )
+            .child(div().w(px(480.)).child(Input::new(&self.input).cleanable(true)))
             .children(self.status.clone().map(|s| div().text_color(muted_fg).child(s)))
             .child(
                 div()
                     .id("resultados")
                     .flex_1()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .child(div().flex().flex_wrap().gap_5().children(cards)),
             )
     }
