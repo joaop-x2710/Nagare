@@ -277,7 +277,7 @@ fn main() {
                 let host = Host::new(HWND(gpui as *mut _)).unwrap();
                 host.show(true);
                 let exe = concat!(env!("CARGO_MANIFEST_DIR"), "/mpv/mpv.exe");
-                let mpv = Arc::new(Mpv::spawn(exe.as_ref(), host.hwnd().0 as isize, &player::pipe_name()).unwrap());
+                let mpv = player::Player::new(exe.into(), host.hwnd().0 as isize).open().unwrap();
                 mpv.command(&["set", "loop-file", "inf"]).unwrap();
                 mpv.load(&video, "soak", None).unwrap();
                 let (m, hh) = (mpv.clone(), host.hwnd().0 as isize);

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, bail};
@@ -18,7 +19,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject,
+    SetInformationJobObject, TerminateJobObject,
 };
 use windows::Win32::System::Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
@@ -31,12 +32,15 @@ pub enum MpvEvent {
     Shutdown,
 }
 
+/// Quem escuta os eventos; `None` = o mpv já fechou.
+type Listeners = Arc<Mutex<Option<Vec<Sender<MpvEvent>>>>>;
+
 /// Todas as chamadas (menos `events`) esperam o mpv por até 2 s: não chamar na thread do GPUI.
 pub struct Mpv {
     child: Child,
-    pipe: String,
     // Conexão só de comandos (eventos desligados nela).
     ipc: Ipc,
+    listeners: Listeners,
     // Fecha por último (Drop dos campos): KILL_ON_JOB_CLOSE derruba o que o mpv tiver aberto (ex.: thumbfast).
     _job: OwnedHandle,
 }
@@ -126,15 +130,18 @@ impl Mpv {
             .context("job object do mpv")
             .and_then(|()| resume(pid))
             .and_then(|()| connect(pipe, Some(&mut child)))
-            .and_then(|f| Ok((BufReader::new(f.try_clone()?), f)));
-        let (reader, writer) = match setup {
+            .and_then(|f| Ok((BufReader::new(f.try_clone()?), f, connect_events(pipe)?)));
+        let (reader, writer, events) = match setup {
             Ok(rw) => rw,
             Err(e) => {
                 let _ = child.kill();
                 return Err(e);
             }
         };
-        let mpv = Mpv { child, pipe: pipe.to_owned(), ipc: Ipc::new(reader, writer), _job: job };
+        let listeners: Listeners = Arc::new(Mutex::new(Some(Vec::new())));
+        let l = listeners.clone();
+        std::thread::spawn(move || broadcast(BufReader::new(events), &l));
+        let mpv = Mpv { child, ipc: Ipc::new(reader, writer), listeners, _job: job };
         mpv.command(&["disable_event", "all"])?;
         Ok(mpv)
     }
@@ -171,36 +178,29 @@ impl Mpv {
         }))
     }
 
-    /// Cada chamada abre uma conexão própria; só vê eventos de depois da chamada. Termina com `Shutdown`.
+    /// Só vê eventos de depois da chamada. Termina com `Shutdown`, também quando o mpv cai.
     pub fn events(&self) -> Receiver<MpvEvent> {
         let (tx, rx) = channel();
-        let Ok(file) = connect(&self.pipe, None) else {
-            let _ = tx.send(MpvEvent::Shutdown);
-            return rx;
-        };
-        let observed = file
-            .try_clone()
-            .and_then(|mut w| w.write_all(format!("{}
-", json!({ "command": ["observe_property", 1, "fullscreen"] })).as_bytes()));
-        if observed.is_err() {
-            let _ = tx.send(MpvEvent::Shutdown);
-            return rx;
-        }
-        std::thread::spawn(move || {
-            for line in BufReader::new(file).lines() {
-                let Ok(line) = line else { break };
-                match parse_event(&line) {
-                    Some(MpvEvent::Shutdown) => break,
-                    Some(ev) if tx.send(ev).is_err() => return,
-                    _ => {}
-                }
+        match self.listeners.lock().unwrap().as_mut() {
+            Some(l) => l.push(tx),
+            None => {
+                let _ = tx.send(MpvEvent::Shutdown);
             }
-            let _ = tx.send(MpvEvent::Shutdown);
-        });
+        }
         rx
     }
-}
 
+    pub fn responds(&self) -> bool {
+        self.command(&["get_property", "pid"]).is_ok()
+    }
+
+    /// Derruba o processo mesmo que alguém ainda segure este `Mpv`.
+    pub fn kill(&self) {
+        unsafe {
+            let _ = TerminateJobObject(HANDLE(self._job.as_raw_handle()), 1);
+        }
+    }
+}
 impl Drop for Mpv {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -261,6 +261,30 @@ fn connect(pipe: &str, mut child: Option<&mut Child>) -> anyhow::Result<File> {
             bail!("mpv saiu antes do IPC abrir ({status})");
         }
         std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn connect_events(pipe: &str) -> anyhow::Result<File> {
+    let mut file = connect(pipe, None)?;
+    file.write_all(format!("{}\n", json!({ "command": ["observe_property", 1, "fullscreen"] })).as_bytes())?;
+    Ok(file)
+}
+
+fn broadcast(events: impl BufRead, listeners: &Mutex<Option<Vec<Sender<MpvEvent>>>>) {
+    for line in events.lines() {
+        let Ok(line) = line else { break };
+        match parse_event(&line) {
+            Some(MpvEvent::Shutdown) => break,
+            Some(ev) => {
+                if let Some(l) = listeners.lock().unwrap().as_mut() {
+                    l.retain(|tx| tx.send(ev).is_ok());
+                }
+            }
+            None => {}
+        }
+    }
+    for tx in listeners.lock().unwrap().take().into_iter().flatten() {
+        let _ = tx.send(MpvEvent::Shutdown);
     }
 }
 
@@ -361,11 +385,44 @@ mod tests {
         assert_eq!(ipc.request(&["get_property", "pause"]).unwrap_err().to_string(), "O mpv não respondeu");
     }
 
+    #[test]
+    fn broadcast_reaches_every_listener_and_ends_with_shutdown() {
+        let listeners = Mutex::new(Some(Vec::new()));
+        let listen = || {
+            let (tx, rx) = channel();
+            listeners.lock().unwrap().as_mut().unwrap().push(tx);
+            rx
+        };
+        let (a, b) = (listen(), listen());
+        drop(listen());
+        let (r, mut w) = std::io::pipe().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| broadcast(BufReader::new(r), &listeners));
+            w.write_all(b"{\"event\":\"end-file\",\"reason\":\"eof\"}\n").unwrap();
+            assert_eq!(a.recv_timeout(IPC_TIMEOUT), Ok(MpvEvent::EndFile));
+            assert_eq!(b.recv_timeout(IPC_TIMEOUT), Ok(MpvEvent::EndFile));
+            assert_eq!(listeners.lock().unwrap().as_ref().unwrap().len(), 2);
+            drop(w);
+        });
+        assert_eq!((a.try_recv(), b.try_recv()), (Ok(MpvEvent::Shutdown), Ok(MpvEvent::Shutdown)));
+        assert!(listeners.lock().unwrap().is_none());
+    }
+
     // Os testes abaixo precisam do mpv/ da Task 3 (scripts/setup-mpv.ps1).
     const MPV_EXE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/mpv/mpv.exe");
 
     fn spawn(name: &str) -> Mpv {
         Mpv::spawn(Path::new(MPV_EXE), 0, &format!(r"\\.\pipe\nagare-test-{}-{name}", std::process::id())).unwrap()
+    }
+
+    // O mpv manda o estado da tela cheia assim que começa a ser observado.
+    fn next_event(events: &Receiver<MpvEvent>) -> MpvEvent {
+        loop {
+            match events.recv_timeout(Duration::from_secs(15)).unwrap() {
+                MpvEvent::Fullscreen(_) => {}
+                ev => return ev,
+            }
+        }
     }
 
     // Clipe de 3 s numa pasta só dele (o autoload.lua enfileiraria vizinhos).
@@ -406,6 +463,22 @@ mod tests {
         assert!(mpv.duration().is_some());
         // O perfil automático do mpv-anime-build vence a linha de comando; o overlay nagare.conf corrige.
         assert_eq!(mpv.command(&["get_property", "current-gpu-context"]).unwrap(), json!("d3d11"));
+    }
+
+    #[test]
+    #[ignore]
+    fn player_opens_another_mpv_after_a_crash() {
+        let player = crate::player::Player::new(MPV_EXE.into(), 0);
+        let first = player.open().unwrap();
+        let events = first.events();
+        let pid = first.child.id();
+        assert_eq!(player.open().unwrap().child.id(), pid);
+        first.kill();
+        assert_eq!(next_event(&events), MpvEvent::Shutdown);
+        assert_eq!(first.events().try_recv(), Ok(MpvEvent::Shutdown));
+        let second = player.open().unwrap();
+        assert_ne!(second.child.id(), pid);
+        assert!(second.responds() && !pid_alive(pid));
     }
 
     #[test]
@@ -453,8 +526,8 @@ mod tests {
         let mpv = spawn("endfile");
         let events = mpv.events();
         mpv.load(&short_clip("endfile"), "fim", None).unwrap();
-        assert_eq!(events.recv_timeout(Duration::from_secs(15)).unwrap(), MpvEvent::EndFile);
+        assert_eq!(next_event(&events), MpvEvent::EndFile);
         drop(mpv);
-        assert_eq!(events.recv_timeout(Duration::from_secs(5)).unwrap(), MpvEvent::Shutdown);
+        assert_eq!(next_event(&events), MpvEvent::Shutdown);
     }
 }

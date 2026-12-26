@@ -26,7 +26,7 @@ use crate::{
     db::{self, Db},
     meta::{Anime, EpKey},
     nyaa::Candidate,
-    player::{host::Host, mpv::MpvEvent},
+    player::{host::Host, mpv::{Mpv, MpvEvent}},
     session::ask_seen,
     torrent::{Engine, NeedFile, Stats},
     ui::{
@@ -47,6 +47,8 @@ const WARN_AFTER: Duration = Duration::from_secs(20);
 /// Vale pro 1º byte e pro meio: num seek em enxame lento alguma peça chega nesse tempo.
 /// É o mesmo prazo do `network-timeout` do mpv.
 const STOP_AFTER: Duration = Duration::from_secs(60);
+/// O mpv caiu de novo dentro desse tempo: o problema é o arquivo ou a placa, reabrir não resolve.
+const FELL_AGAIN: Duration = Duration::from_secs(60);
 
 /// Incompleto e sem progresso há mais de `limit`.
 fn stalled(st: &Stats, since_progress: Duration, limit: Duration) -> bool {
@@ -80,6 +82,7 @@ pub struct PlayerView {
     chosen: Option<usize>,
     /// Vídeos do batch quando nenhum arquivo bateu com o episódio: o usuário escolhe um.
     choices: Option<Vec<(usize, String, u64)>>,
+    fell_at: Option<Instant>,
     thumbs_on: bool,
     ended: bool,
     picking: bool,
@@ -151,6 +154,14 @@ fn drop_release(db: &Db, engine: &Engine, hash: &str) {
     }
 }
 
+struct Opened {
+    hash: String,
+    file: String,
+    mpv: Arc<Mpv>,
+    events: Receiver<MpvEvent>,
+    complete: bool,
+}
+
 /// Bloqueia (torrent, banco, IPC do mpv): rodar no background executor. A URL do stream não sai daqui.
 fn open(
     shared: &Shared,
@@ -163,10 +174,15 @@ fn open(
     file: Option<usize>,
     slot: &Slot,
     generation: u64,
-) -> anyhow::Result<(String, String, Receiver<MpvEvent>, bool)> {
+) -> anyhow::Result<Opened> {
+    if shared.demo {
+        let mpv = shared.player.open()?;
+        let events = mpv.events();
+        mpv.load(torrent_url, title, shared.db.progress("demo", watching).map(|(pos, _)| pos))?;
+        return Ok(Opened { hash: "demo".into(), file: torrent_url.into(), mpv, events, complete: true });
+    }
     let engine = shared.engine.get().context("O torrent ainda está iniciando. Tenta de novo em instantes.")?;
-    // O motor só aparece depois de o mpv abrir ou falhar: mpv vazio aqui = não abriu.
-    let mpv = shared.mpv.get().context("O mpv não abriu. Rode scripts/setup-mpv.ps1 e reabra o Nagare.")?;
+    let mpv = shared.player.open()?;
     let s = engine.play(torrent_url, episode, target, ids, file)?;
     let start = shared.db.progress(&s.info_hash, watching).filter(|_| !shared.db.is_watched(&s.info_hash, watching)).map(|(pos, _)| pos);
     let complete = engine.stats(&s.info_hash).is_some_and(|st| st.total > 0 && st.downloaded >= st.total);
@@ -192,7 +208,7 @@ fn open(
         drop_release(&shared.db, engine, &prev);
     }
     cache::sweep(&shared.db, engine, cache::cap_bytes(shared.db.cache_cap_gb()));
-    Ok((s.info_hash, s.file_name, events, complete))
+    Ok(Opened { hash: s.info_hash, file: s.file_name, mpv, events, complete })
 }
 
 impl PlayerView {
@@ -229,6 +245,7 @@ impl PlayerView {
             status: None,
             chosen: None,
             choices: None,
+            fell_at: None,
             thumbs_on: false,
             ended: false,
             picking: false,
@@ -242,8 +259,8 @@ impl PlayerView {
     }
 
     pub fn start(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        // a demonstração não tem torrent: abre direto no fim do episódio
-        if self.shared.demo {
+        // a demonstração sem vídeo abre direto no fim do episódio
+        if self.releases.is_empty() {
             self.ended = true;
             return cx.notify();
         }
@@ -270,7 +287,7 @@ impl PlayerView {
         self.task = Some(cx.spawn_in(window, async move |this, cx| {
             let s = shared.clone();
             let opened = cx.background_executor().spawn(async move { open(&s, &url, &title, watching, episode, target, &ids, file, &slot, generation) }).await;
-            let (hash, file, events, complete) = match opened {
+            let Opened { hash, file, mpv, events, complete } = match opened {
                 Ok(o) => o,
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
@@ -300,11 +317,10 @@ impl PlayerView {
             let Ok(mut check_subs) = ok else { return };
             for tick in 1u32.. {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let (s, h, check) = (shared.clone(), hash.clone(), check_subs);
+                let (s, h, mpv, check) = (shared.clone(), hash.clone(), mpv.clone(), check_subs);
                 let (stats, pos, waiting, subs) = cx
                     .background_executor()
                     .spawn(async move {
-                        let mpv = s.mpv.get().expect("mpv aberto antes do play");
                         let pos = mpv.time_pos().zip(mpv.duration());
                         // abrindo o arquivo (propriedade indisponível) ou sem buffer = o mpv está esperando dado
                         let waiting = mpv
@@ -316,9 +332,15 @@ impl PlayerView {
                         (s.engine.get().and_then(|e| e.stats(&h)), pos, waiting, subs)
                     })
                     .await;
-                let ended = events.try_iter().any(|e| e == MpvEvent::EndFile);
+                let got: Vec<_> = events.try_iter().collect();
+                let ended = got.contains(&MpvEvent::EndFile);
+                let fell = !ended && got.contains(&MpvEvent::Shutdown);
                 check_subs &= subs.is_none();
                 let go_on = this.update_in(cx, |this, window, cx| {
+                    if fell {
+                        this.reopen(window, cx);
+                        return false;
+                    }
                     if subs == Some(false) {
                         this.auto = false;
                         ui::toast("Sem legenda em português neste release. Escolha outro na lista.", window, cx);
@@ -331,6 +353,21 @@ impl PlayerView {
                 }
             }
         }));
+        cx.notify();
+    }
+
+    /// O mpv caiu no meio do episódio: sobe outro e volta ao último ponto salvo.
+    fn reopen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let again = self.fell_at.replace(Instant::now()).is_some_and(|t| t.elapsed() < FELL_AGAIN);
+        if !again {
+            return self.open_release(self.current, window, cx);
+        }
+        self.save_progress(window, cx);
+        self.playing = None;
+        self.file = None;
+        self.host.show(false);
+        self.status = Some("O player fechou sozinho duas vezes. Escolha outro release.".into());
+        self.stop_mpv(false, cx);
         cx.notify();
     }
 
@@ -354,7 +391,7 @@ impl PlayerView {
                 let s = self.shared.clone();
                 cx.background_executor()
                     .spawn(async move {
-                        if let Some(mpv) = s.mpv.get() {
+                        if let Some(mpv) = s.player.current() {
                             let _ = mpv.command(&["script-message", "nagare-thumbs", "yes"]);
                         }
                     })
@@ -448,7 +485,7 @@ impl PlayerView {
             .spawn(async move {
                 // stop antes do stop_streaming: o mpv não pode continuar puxando o stream escondido
                 let hash = slot.unload(|| {
-                    if let Some(mpv) = s.mpv.get() {
+                    if let Some(mpv) = s.player.current() {
                         let _ = mpv.command(&["stop"]);
                     }
                 });
@@ -621,7 +658,7 @@ impl PlayerView {
         let s = self.shared.clone();
         cx.background_executor()
             .spawn(async move {
-                if let Some(mpv) = s.mpv.get() {
+                if let Some(mpv) = s.player.current() {
                     let _ = mpv.command(&["set", "pause", if picking { "yes" } else { "no" }]);
                 }
             })

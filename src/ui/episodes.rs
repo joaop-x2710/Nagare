@@ -429,10 +429,16 @@ impl EpisodesView {
     /// Busca o episódio no Nyaa e toca o melhor release liberado; sem liberado, abre o diálogo.
     pub fn play(&mut self, episode: u32, window: &mut Window, cx: &mut Context<Self>) {
         if self.shared.demo {
-            // só na demonstração, para fotografar o fim do episódio e a pergunta sem mpv
+            // só na demonstração, para fotografar o fim do episódio e a pergunta sem mpv, ou tocar um vídeo do disco
             return match std::env::var("NAGARE_DEMO_PLAY").as_deref() {
                 Ok("fim") => self.open_player(episode, Vec::new(), Vec::new(), 0, false, window, cx),
                 Ok("faixa") => self.ask_about(episode, cx),
+                Ok(video) if std::path::Path::new(video).is_file() => {
+                    let title = format!("[Demo] {} - {episode:02} (1080p)", self.anime.romaji);
+                    let release = release::parse(&title);
+                    let item = nyaa::Item { title, torrent_url: video.into(), ..Default::default() };
+                    self.open_player(episode, vec![Candidate { item, release }], Vec::new(), 0, false, window, cx)
+                }
                 _ => ui::toast("Modo de demonstração: sem torrent.", window, cx),
             };
         }

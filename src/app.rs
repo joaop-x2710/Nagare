@@ -22,7 +22,7 @@ use crate::{
     meta::{Anime, EpKey},
     anilist::Status,
     nyaa::Candidate,
-    player::{host::Host, mpv::{Mpv, MpvEvent}},
+    player::{Player, host::Host, mpv::MpvEvent},
     session::Session,
     setup,
     torrent::Engine,
@@ -48,9 +48,9 @@ pub struct Shared {
     pub http: reqwest::Client,
     rt: Arc<tokio::runtime::Runtime>,
     pub db: Arc<Db>,
-    /// Sobem em segundo plano ao abrir o app; vazios até lá.
+    /// Sobe em segundo plano ao abrir o app; vazio até lá.
     pub engine: Arc<OnceLock<Engine>>,
-    pub mpv: Arc<OnceLock<Mpv>>,
+    pub player: Arc<Player>,
     pub dir: PathBuf,
     pub demo: bool,
     pub session: Entity<Session>,
@@ -151,13 +151,14 @@ impl Nagare {
         let art = cx.new(|_| Art::new(http.clone(), rt.clone(), &dir));
         let session = cx.new(|_| Session::new());
         let imdb = cx.new(|_| Imdb::default());
-        let shared = Shared { http, rt, db, engine: Arc::default(), mpv: Arc::default(), dir: dir.clone(), demo, session, art, imdb, last_request: Arc::default() };
         let RawWindowHandle::Win32(h) = window.window_handle().expect("HWND da janela").as_raw() else {
             unreachable!("só Windows")
         };
         let host = Rc::new(Host::new(HWND(h.hwnd.get() as *mut _)).expect("janela do vídeo"));
+        let player = Arc::new(Player::new(mpv_exe(), host.hwnd().0 as isize));
+        let shared = Shared { http, rt, db, engine: Arc::default(), player, dir: dir.clone(), demo, session, art, imdb, last_request: Arc::default() };
         if !demo {
-            start_backend(shared.clone(), host.hwnd().0 as isize, dir, window, cx);
+            start_backend(shared.clone(), dir, window, cx);
         }
         shared.session.update(cx, |s, cx| s.open(&shared, window, cx));
         shared.art.update(cx, |a, cx| a.sweep_disk(cx));
@@ -306,13 +307,13 @@ impl Nagare {
     }
 
     fn set_fullscreen(&self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shared.mpv.get().is_none() {
-            return window.toggle_fullscreen();
+        if window.is_fullscreen() != on {
+            window.toggle_fullscreen();
         }
-        let mpv = self.shared.mpv.clone();
+        let player = self.shared.player.clone();
         cx.background_executor()
             .spawn(async move {
-                if let Some(mpv) = mpv.get() {
+                if let Some(mpv) = player.current() {
                     mpv.set_fullscreen(on);
                 }
             })
@@ -378,12 +379,21 @@ impl Nagare {
 
     /// O mpv (tecla f, duplo clique, uosc, Esc) pede tela cheia por `fullscreen`; quem muda a janela é o GPUI.
     fn watch_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mpv) = self.shared.mpv.get() else { return };
-        let events = mpv.events();
+        let player = self.shared.player.clone();
         cx.spawn_in(window, async move |this, cx| {
+            let mut events = None;
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
-                let want = events.try_iter().filter_map(|e| if let MpvEvent::Fullscreen(f) = e { Some(f) } else { None }).last();
+                let Some(rx) = &events else {
+                    let player = player.clone();
+                    events = cx.background_executor().spawn(async move { player.current().map(|m| m.events()) }).await;
+                    continue;
+                };
+                let got: Vec<_> = rx.try_iter().collect();
+                if got.contains(&MpvEvent::Shutdown) {
+                    events = None;
+                }
+                let want = got.into_iter().filter_map(|e| if let MpvEvent::Fullscreen(f) = e { Some(f) } else { None }).next_back();
                 if let Some(want) = want {
                     let _ = this.update_in(cx, |_, window, cx| {
                         if window.is_fullscreen() != want {
@@ -408,12 +418,11 @@ impl Nagare {
 }
 
 /// Sobe mpv e motor de torrent fora da thread da UI, e roda a limpeza do cache uma vez.
-fn start_backend(shared: Shared, host: isize, dir: PathBuf, window: &mut Window, cx: &mut Context<Nagare>) {
+fn start_backend(shared: Shared, dir: PathBuf, window: &mut Window, cx: &mut Context<Nagare>) {
     cx.spawn_in(window, async move |this, cx| {
         let s = shared.clone();
-        let mpv_path = mpv_exe();
         let mpv_dir = data_dir().join("mpv");
-        let baixar = mpv_path.starts_with(&mpv_dir) && setup::needs_install(&mpv_dir);
+        let baixar = s.player.exe.starts_with(&mpv_dir) && setup::needs_install(&mpv_dir);
         if baixar {
             let _ = this.update_in(cx, |_, window, cx| {
                 ui::toast("Baixando o player pela primeira vez (cerca de 70 MB). O app abre quando terminar.", window, cx);
@@ -422,18 +431,11 @@ fn start_backend(shared: Shared, host: isize, dir: PathBuf, window: &mut Window,
         let erro = cx
             .background_executor()
             .spawn(async move {
-                // O mpv vem antes: quando o motor aparece, o mpv já abriu ou já falhou (o `open()` conta com isso).
                 // Um mpv que falha não impede o motor de subir.
                 let instalado = if baixar { setup::install(&s, &mpv_dir).await } else { Ok(()) };
                 let mpv_erro = match instalado {
                     Err(e) => Some(format!("Não consegui baixar o player: {e}. Rode scripts\\setup-mpv.ps1 ou tente de novo mais tarde.")),
-                    Ok(()) => match Mpv::spawn(&mpv_path, host, &crate::player::pipe_name()) {
-                        Ok(mpv) => {
-                            let _ = s.mpv.set(mpv);
-                            None
-                        }
-                        Err(e) => Some(format!("Não consegui abrir o mpv: {e}")),
-                    },
+                    Ok(()) => s.player.open().err().map(|e| format!("{e:#}")),
                 };
                 let engine_erro = match Engine::start(dir.join("anime-cache"), s.db.allow_upload()) {
                     Ok(engine) => {
