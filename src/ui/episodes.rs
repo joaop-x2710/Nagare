@@ -1,20 +1,69 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike as _, Local};
-use gpui::{Context, Entity, SharedString, Task, WeakEntity, Window, div, prelude::*, px, rgba};
+use gpui::{AnyElement, Context, Entity, SharedString, Subscription, Task, WeakEntity, Window, div, prelude::*, px, rgba};
 use gpui_component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
+    input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenuItem},
 };
 
 use crate::{
+    anilist::{self, AuthError, Change, ListEntry, Status},
     app::{Nagare, Shared},
     date,
     meta::{self, Anime, EpKey},
     nyaa::{self, Candidate},
     release,
-    ui::{self, library::LibraryView},
+    ui::{self, account, library::{self, LibraryView}},
 };
+
+/// A entrada da pessoa para este anime no AniList.
+enum Account {
+    Loading,
+    SignedOut,
+    Failed(SharedString),
+    Ready(Option<ListEntry>),
+}
+
+#[derive(Debug, PartialEq)]
+enum EpButton {
+    Mark,
+    MarkUpTo,
+    Unmark,
+}
+
+/// Só o último visto desmarca: um clique errado num anterior apagaria vários.
+fn ep_button(episode: u32, progress: u32) -> Option<EpButton> {
+    if episode == progress {
+        Some(EpButton::Unmark)
+    } else if episode == progress + 1 {
+        Some(EpButton::Mark)
+    } else {
+        (episode > progress).then_some(EpButton::MarkUpTo)
+    }
+}
+
+fn saved_message(before: Option<ListEntry>, change: Change, after: ListEntry) -> String {
+    let now = format!("Agora em {}.", after.status.label());
+    match change {
+        Change::Status(_) => now,
+        Change::Score(_) => after.score.map_or("Nota removida.".into(), |s| format!("Nota {} salva.", library::decimal(s))),
+        Change::Progress { progress, .. } => {
+            let seen = before.map_or(0, |e| e.progress);
+            let mut msg = if progress > seen {
+                format!("Episódio {progress} marcado no AniList.")
+            } else {
+                format!("Episódio {seen} desmarcado no AniList.")
+            };
+            if before.map(|e| e.status) != Some(after.status) {
+                msg = format!("{msg} {now}");
+            }
+            msg
+        }
+    }
+}
 
 /// Nenhum grupo liberado tem o episódio: o usuário escolhe um dos outros, ou nada baixa.
 struct Fora {
@@ -31,8 +80,12 @@ pub struct EpisodesView {
     titles: HashMap<u32, String>,
     keys: HashMap<u32, EpKey>,
     dates: HashMap<u32, String>,
-    /// Progresso no AniList: conta como assistido na tela, sem ir pro banco.
-    progress: u32,
+    /// O progresso daqui conta como assistido na tela, sem ir pro banco.
+    account: Account,
+    score_input: Entity<InputState>,
+    saving: bool,
+    fetch: Option<Task<()>>,
+    _sub: Subscription,
     /// De onde a pessoa veio, pro "Voltar".
     library: Option<Entity<LibraryView>>,
     watched: HashSet<u32>,
@@ -47,7 +100,6 @@ impl EpisodesView {
         shared: Shared,
         root: WeakEntity<Nagare>,
         anime: Anime,
-        progress: u32,
         library: Option<Entity<LibraryView>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -65,21 +117,191 @@ impl EpisodesView {
         })
         .detach();
         let watched = shared.db.watched_episodes(anime.id).into_iter().collect();
-        EpisodesView {
+        let score_input = cx.new(|cx| InputState::new(window, cx).placeholder("Nota"));
+        let _sub = cx.subscribe_in(&score_input, window, |this, _, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.save_score(window, cx);
+            }
+        });
+        let mut view = EpisodesView {
             shared,
             root,
             anime,
             titles: HashMap::new(),
             keys: HashMap::new(),
             dates: HashMap::new(),
-            progress,
+            account: Account::Loading,
+            score_input,
+            saving: false,
+            fetch: None,
+            _sub,
             library,
             watched,
             busy: None,
             status: None,
             fora: None,
             task: None,
+        };
+        view.load_entry(window, cx);
+        view
+    }
+
+    fn load_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.account = Account::Loading;
+        let (shared, id) = (self.shared.clone(), self.anime.id);
+        let read = account::read_token(cx);
+        self.fetch = Some(cx.spawn_in(window, async move |this, cx| {
+            let fetched = match read.await {
+                Ok(token) => {
+                    let http = shared.http.clone();
+                    shared.net(async move { anilist::entry(&http, &token, id).await }).await
+                }
+                Err(e) => Err(e),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                match fetched {
+                    Ok(entry) => this.show_entry(entry, window, cx),
+                    Err(AuthError::Invalid) => this.account = Account::SignedOut,
+                    Err(AuthError::Other(msg)) => this.account = Account::Failed(msg.into()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn show_entry(&mut self, entry: Option<ListEntry>, window: &mut Window, cx: &mut Context<Self>) {
+        let score = entry.and_then(|e| e.score).map(library::decimal).unwrap_or_default();
+        self.score_input.update(cx, |i, cx| i.set_value(score, window, cx));
+        self.account = Account::Ready(entry);
+    }
+
+    fn set_status(&mut self, status: Status, window: &mut Window, cx: &mut Context<Self>) {
+        let Account::Ready(entry) = self.account else { return };
+        if entry.map(|e| e.status) != Some(status) {
+            self.save(Change::Status(status), window, cx);
         }
+    }
+
+    fn save_score(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Account::Ready(Some(entry)) = self.account else { return };
+        if self.saving {
+            return;
+        }
+        let Some(score) = anilist::parse_score(&self.score_input.read(cx).value()) else {
+            ui::toast("Digite uma nota de 0 a 10, com no máximo uma casa.", window, cx);
+            return;
+        };
+        if score != anilist::raw_score(entry.score) {
+            self.save(Change::Score(score), window, cx);
+        }
+    }
+
+    fn click_episode(&mut self, episode: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Account::Ready(entry) = self.account else { return };
+        let change = match (ep_button(episode, entry.map_or(0, |e| e.progress)), entry) {
+            (Some(EpButton::Unmark), Some(entry)) => anilist::unmark(entry),
+            (Some(EpButton::Mark | EpButton::MarkUpTo), _) => anilist::mark(entry, episode, self.anime.episodes),
+            _ => return,
+        };
+        self.save(change, window, cx);
+    }
+
+    /// Só chamar a partir de um clique (ou Enter) da pessoa: escreve na conta dela.
+    fn save(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        let Account::Ready(before) = self.account else { return };
+        if self.saving {
+            return;
+        }
+        self.saving = true;
+        let (shared, id, library) = (self.shared.clone(), self.anime.id, self.library.clone());
+        let read = account::read_token(cx);
+        // Solta: sair da tela no meio não pode perder o aviso nem a atualização da lista.
+        cx.spawn_in(window, async move |this, cx| {
+            let saved = match read.await {
+                Ok(token) => {
+                    let http = shared.http.clone();
+                    shared.net(async move { anilist::save(&http, &token, id, before, change).await }).await
+                }
+                Err(e) => Err(e),
+            };
+            let _ = cx.update(|window, cx| {
+                match &saved {
+                    Ok(after) => {
+                        ui::toast_ok(saved_message(before, change, *after), window, cx);
+                        if let Some(library) = &library {
+                            library.update(cx, |l, cx| l.update_entry(id, *after, cx));
+                        }
+                    }
+                    Err(AuthError::Invalid) => ui::toast("O login do AniList venceu. Entre de novo em Configurações.", window, cx),
+                    Err(AuthError::Other(msg)) => ui::toast(msg.clone(), window, cx),
+                }
+                let _ = this.update(cx, |this, cx| {
+                    this.saving = false;
+                    match saved {
+                        Ok(after) => this.show_entry(Some(after), window, cx),
+                        Err(AuthError::Invalid) => this.account = Account::SignedOut,
+                        // O pedido pode ter chegado mesmo sem resposta, ou a entrada mudou em outro lugar.
+                        Err(AuthError::Other(_)) => this.load_entry(window, cx),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_account(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let muted_fg = cx.theme().muted_foreground;
+        let row = div().flex().items_center().gap_3();
+        let entry = match &self.account {
+            Account::Loading | Account::SignedOut => return None,
+            Account::Failed(msg) => {
+                let retry = Button::new("entrada-tentar").ghost().small().label("Tentar de novo");
+                return Some(
+                    row.text_sm()
+                        .text_color(muted_fg)
+                        .child(msg.clone())
+                        .child(retry.on_click(cx.listener(|this, _, window, cx| this.load_entry(window, cx))))
+                        .into_any_element(),
+                );
+            }
+            Account::Ready(entry) => *entry,
+        };
+        let current = entry.map(|e| e.status);
+        let button = Button::new("status").small().label(current.map_or("Adicionar à lista", Status::label)).dropdown_caret(true);
+        // O menu abre pelo invólucro mesmo com o botão desabilitado: enquanto salva, fica sem menu.
+        let status = if self.saving {
+            button.disabled(true).into_any_element()
+        } else {
+            let view = cx.weak_entity();
+            button
+                .dropdown_menu(move |menu, _, _| {
+                    Status::ALL.into_iter().fold(menu, |menu, status| {
+                        let view = view.clone();
+                        menu.item(PopupMenuItem::new(status.label()).checked(current == Some(status)).on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |this, cx| this.set_status(status, window, cx));
+                        }))
+                    })
+                })
+                .into_any_element()
+        };
+        Some(
+            row.child(status)
+                .when_some(entry, |row, e| {
+                    row.child(div().text_sm().text_color(muted_fg).child(library::progress_label(e.progress, self.anime.episodes)))
+                        .child(div().w(px(70.)).child(Input::new(&self.score_input).small().disabled(self.saving)))
+                        .child(
+                            Button::new("salvar-nota")
+                                .small()
+                                .label("Salvar nota")
+                                .disabled(self.saving)
+                                .on_click(cx.listener(|this, _, window, cx| this.save_score(window, cx))),
+                        )
+                })
+                .into_any_element(),
+        )
     }
 
     pub fn refresh_watched(&mut self, cx: &mut Context<Self>) {
@@ -250,6 +472,12 @@ impl Render for EpisodesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let (muted_fg, border) = (t.muted_foreground, t.border);
+        // `None` enquanto não se sabe o progresso: sem botões de marcar.
+        let known = match self.account {
+            Account::Ready(entry) => Some(entry.map_or(0, |e| e.progress)),
+            _ => None,
+        };
+        let progress = known.unwrap_or(0);
         let rows = (1..=self.anime.available()).map(|ep| {
             let title = self.titles.get(&ep).cloned().unwrap_or_default();
             let busy = self.busy == Some(ep);
@@ -270,14 +498,29 @@ impl Render for EpisodesView {
                     }
                 }))
                 .child(div().w(px(40.)).text_color(muted_fg).child(format!("{ep:02}")))
-                .child(div().flex_1().text_ellipsis().child(title))
-                .children(self.dates.get(&ep).map(|d| div().text_sm().text_color(muted_fg).child(d.clone())))
+                .child(div().flex_1().min_w_0().text_ellipsis().child(title))
+                .child(div().w(px(90.)).flex_shrink_0().text_sm().text_color(muted_fg).children(self.dates.get(&ep).cloned()))
                 .child(div().w(px(100.)).flex_shrink_0().text_sm().text_color(muted_fg).child(if busy {
                     "Procurando..."
-                } else if ep <= self.progress || self.watched.contains(&ep) {
+                } else if ep <= progress || self.watched.contains(&ep) {
                     "Assistido"
                 } else {
                     ""
+                }))
+                .children(known.map(|progress| {
+                    let button = ep_button(ep, progress).map(|kind| {
+                        Button::new(("marcar", ep))
+                            .ghost()
+                            .xsmall()
+                            .label(match kind {
+                                EpButton::Mark => "Marcar como visto",
+                                EpButton::MarkUpTo => "Marcar até aqui",
+                                EpButton::Unmark => "Desmarcar",
+                            })
+                            .disabled(self.saving)
+                            .on_click(cx.listener(move |this, _, window, cx| this.click_episode(ep, window, cx)))
+                    });
+                    div().w(px(150.)).flex_shrink_0().flex().justify_end().children(button)
                 }))
         });
         let header = div()
@@ -302,6 +545,7 @@ impl Render for EpisodesView {
             .gap_4()
             .p_6()
             .child(header)
+            .children(self.render_account(cx))
             .children(next.map(|n| div().text_sm().text_color(muted_fg).child(n)))
             .children(self.status.clone().map(|s| div().text_color(muted_fg).child(s)))
             .child(div().id("episodios").flex_1().overflow_y_scroll().children(rows))
@@ -407,6 +651,30 @@ mod tests {
         assert_eq!(queries(&a, 112)[..2], ["Sample Show 112", "Sample Show: English 112"]);
         assert_eq!(queries(&anime("", Some("Only English")), 1), ["Only English 01", "Only English batch"]);
         assert_eq!(queries(&anime("Same", Some("Same")), 1), ["Same 01", "Same batch"]);
+    }
+
+    #[test]
+    fn botao_de_cada_episodio() {
+        let buttons = |progress| (1..=5).map(|ep| ep_button(ep, progress)).collect::<Vec<_>>();
+        use EpButton::*;
+        assert_eq!(buttons(0), [Some(Mark), Some(MarkUpTo), Some(MarkUpTo), Some(MarkUpTo), Some(MarkUpTo)]);
+        assert_eq!(buttons(3), [None, None, Some(Unmark), Some(Mark), Some(MarkUpTo)]);
+        assert_eq!(buttons(5), [None, None, None, None, Some(Unmark)]);
+    }
+
+    #[test]
+    fn avisos_depois_de_salvar() {
+        let have = |status, progress, score| ListEntry { status, progress, score };
+        let watching = have(Status::Current, 4, None);
+        let five = Change::Progress { progress: 5, status: Status::Current };
+        assert_eq!(saved_message(Some(watching), five, have(Status::Current, 5, None)), "Episódio 5 marcado no AniList.");
+        assert_eq!(saved_message(None, five, have(Status::Current, 5, None)), "Episódio 5 marcado no AniList. Agora em Assistindo.");
+        let three = Change::Progress { progress: 3, status: Status::Current };
+        assert_eq!(saved_message(Some(watching), three, have(Status::Current, 3, None)), "Episódio 4 desmarcado no AniList.");
+        let paused = Change::Status(Status::Paused);
+        assert_eq!(saved_message(Some(watching), paused, have(Status::Paused, 4, None)), "Agora em Pausados.");
+        assert_eq!(saved_message(Some(watching), Change::Score(85), have(Status::Current, 4, Some(8.5))), "Nota 8,5 salva.");
+        assert_eq!(saved_message(Some(watching), Change::Score(0), watching), "Nota removida.");
     }
 
     #[test]

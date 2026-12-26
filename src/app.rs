@@ -136,13 +136,13 @@ impl Nagare {
         cx.notify();
     }
 
-    pub fn open_episodes(&mut self, anime: Anime, progress: u32, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_episodes(&mut self, anime: Anime, window: &mut Window, cx: &mut Context<Self>) {
         let library = match &self.screen {
             Screen::Library(l) => Some(l.clone()),
             _ => None,
         };
         let (shared, root) = (self.shared.clone(), cx.weak_entity());
-        self.screen = Screen::Episodes(cx.new(|cx| EpisodesView::new(shared, root, anime, progress, library, window, cx)));
+        self.screen = Screen::Episodes(cx.new(|cx| EpisodesView::new(shared, root, anime, library, window, cx)));
         cx.notify();
     }
 

@@ -118,7 +118,7 @@ impl Render for SearchView {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let Some(anime) = this.results.get(i).cloned() else { return };
-                    let _ = this.root.update(cx, |root, cx| root.open_episodes(anime, 0, window, cx));
+                    let _ = this.root.update(cx, |root, cx| root.open_episodes(anime, window, cx));
                 }))
                 .child(
                     div()

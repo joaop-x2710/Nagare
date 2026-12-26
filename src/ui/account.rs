@@ -1,4 +1,4 @@
-use gpui::{Context, Entity, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{App, Context, Entity, Subscription, Task, Window, div, prelude::*, px};
 use gpui_component::{
     ActiveTheme as _,
     button::{Button, ButtonVariants as _},
@@ -11,8 +11,20 @@ use crate::{
     ui,
 };
 
-pub(crate) const KEY: &str = "nagare:anilist";
+const KEY: &str = "nagare:anilist";
 const USER: &str = "anilist";
+
+/// O token salvo, lido de novo a cada pedido.
+pub(crate) fn read_token(cx: &App) -> impl Future<Output = Result<Token, AuthError>> + use<> {
+    let read = cx.read_credentials(KEY);
+    async move {
+        match read.await {
+            Ok(Some((_, bytes))) => std::str::from_utf8(&bytes).ok().and_then(Token::parse).ok_or(AuthError::Invalid),
+            Ok(None) => Err(AuthError::Invalid),
+            Err(e) => Err(AuthError::Other(format!("Não consegui ler o login salvo: {e}"))),
+        }
+    }
+}
 
 enum State {
     Checking,

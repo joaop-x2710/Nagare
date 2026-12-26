@@ -12,20 +12,11 @@ use gpui_component::{
 };
 
 use crate::{
-    anilist::{self, AnimeStats, AuthError, Entry, Status, Token, Viewer},
+    anilist::{self, AnimeStats, AuthError, Entry, ListEntry, Status, Viewer},
     app::{Nagare, Shared},
     date,
     ui::{self, account},
 };
-
-const TABS: [(Status, &str); 6] = [
-    (Status::Current, "Assistindo"),
-    (Status::Planning, "Planejando"),
-    (Status::Completed, "Completos"),
-    (Status::Paused, "Pausados"),
-    (Status::Dropped, "Abandonados"),
-    (Status::Repeating, "Revendo"),
-];
 
 struct Data {
     viewer: Viewer,
@@ -94,24 +85,20 @@ impl LibraryView {
             self.state = State::Loading;
         }
         let shared = self.shared.clone();
-        let read = cx.read_credentials(account::KEY);
+        let read = account::read_token(cx);
         self.pending = Some(cx.spawn_in(window, async move |this, cx| {
             let fetched = match read.await {
-                Ok(None) => Err(AuthError::Invalid),
-                Err(e) => Err(AuthError::Other(format!("Não consegui ler o login salvo: {e}"))),
-                Ok(Some((_, bytes))) => match std::str::from_utf8(&bytes).ok().and_then(Token::parse) {
-                    Some(token) => {
-                        let http = shared.http.clone();
-                        shared
-                            .net(async move {
-                                let viewer = anilist::viewer(&http, &token).await?;
-                                let entries = anilist::list(&http, &token, viewer.id).await?;
-                                Ok(Data { viewer, entries })
-                            })
-                            .await
-                    }
-                    None => Err(AuthError::Invalid),
-                },
+                Ok(token) => {
+                    let http = shared.http.clone();
+                    shared
+                        .net(async move {
+                            let viewer = anilist::viewer(&http, &token).await?;
+                            let entries = anilist::list(&http, &token, viewer.id).await?;
+                            Ok(Data { viewer, entries })
+                        })
+                        .await
+                }
+                Err(e) => Err(e),
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.loading = false;
@@ -162,8 +149,15 @@ impl LibraryView {
 
     fn filter(&mut self) {
         let State::Ready(data) = &self.state else { return };
-        let status = TABS[self.tab].0;
-        self.rows = (0..data.entries.len()).filter(|&i| data.entries[i].status == status).collect();
+        self.rows = tab_rows(&data.entries, Status::ALL[self.tab]);
+    }
+
+    /// Aplica a resposta de uma escrita, sem pedido novo.
+    pub fn update_entry(&mut self, media_id: i64, list: ListEntry, cx: &mut Context<Self>) {
+        let State::Ready(data) = &mut self.state else { return };
+        set_entry(&mut data.entries, media_id, list);
+        self.filter();
+        cx.notify();
     }
 
     fn select_tab(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -208,8 +202,8 @@ impl LibraryView {
     fn open(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let State::Ready(data) = &self.state else { return };
         let Some(entry) = data.entries.get(index) else { return };
-        let (anime, progress) = (entry.anime.clone(), entry.progress);
-        let _ = self.root.update(cx, |root, cx| root.open_episodes(anime, progress, window, cx));
+        let anime = entry.anime.clone();
+        let _ = self.root.update(cx, |root, cx| root.open_episodes(anime, window, cx));
     }
 
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -270,7 +264,7 @@ impl LibraryView {
     fn render_ready(&self, data: &Data, cx: &Context<Self>) -> AnyElement {
         let t = cx.theme();
         let (muted, muted_fg) = (t.muted, t.muted_foreground);
-        let labels = TABS.map(|(status, label)| format!("{label} ({})", data.entries.iter().filter(|e| e.status == status).count()));
+        let labels = Status::ALL.map(|s| format!("{} ({})", s.label(), tab_rows(&data.entries, s).len()));
         let list = if self.rows.is_empty() {
             div().text_color(muted_fg).child("Nada aqui.").into_any_element()
         } else {
@@ -318,8 +312,18 @@ impl LibraryView {
     }
 }
 
+fn tab_rows(entries: &[Entry], status: Status) -> Vec<usize> {
+    (0..entries.len()).filter(|&i| entries[i].list.status == status).collect()
+}
+
+fn set_entry(entries: &mut [Entry], media_id: i64, list: ListEntry) {
+    if let Some(e) = entries.iter_mut().find(|e| e.anime.id == media_id) {
+        e.list = list;
+    }
+}
+
 /// Uma casa decimal, com vírgula.
-fn decimal(n: f64) -> String {
+pub(crate) fn decimal(n: f64) -> String {
     format!("{n:.1}").replace('.', ",")
 }
 
@@ -332,15 +336,19 @@ fn stats_text(s: &AnimeStats) -> String {
 }
 
 fn progress_text(e: &Entry) -> String {
-    let mut text = match e.anime.episodes {
-        Some(total) => format!("{} de {total}", e.progress),
-        None if e.progress == 0 => "Não começou".to_string(),
-        None => format!("Episódio {}", e.progress),
-    };
-    if let Some(score) = e.score {
+    let mut text = progress_label(e.list.progress, e.anime.episodes);
+    if let Some(score) = e.list.score {
         text += &format!(" · nota {}", decimal(score));
     }
     text
+}
+
+pub(crate) fn progress_label(progress: u32, total: Option<u32>) -> String {
+    match total {
+        Some(total) => format!("{progress} de {total}"),
+        None if progress == 0 => "Não começou".to_string(),
+        None => format!("Episódio {progress}"),
+    }
 }
 
 fn date_text<Tz: chrono::TimeZone>(e: &Entry, year: i32, tz: &Tz) -> Option<String> {
@@ -396,6 +404,24 @@ mod tests {
     use crate::{anilist::StartDate, meta::{Airing, Anime}};
 
     #[test]
+    fn atualizar_entrada_troca_de_aba() {
+        let entry = |id, status| Entry {
+            anime: Anime { id, title: "x".into(), romaji: "x".into(), english: None, cover: String::new(), episodes: None, next_airing: None, upcoming: false },
+            list: ListEntry { status, progress: 1, score: None },
+            premiere: None,
+        };
+        let mut entries = [entry(1, Status::Current), entry(2, Status::Current), entry(3, Status::Paused)];
+        let new = ListEntry { status: Status::Completed, progress: 12, score: Some(9.0) };
+        let others = [entries[1].list, entries[2].list];
+        set_entry(&mut entries, 1, new);
+        set_entry(&mut entries, 99, new);
+        assert_eq!(tab_rows(&entries, Status::Current), [1]);
+        assert_eq!(tab_rows(&entries, Status::Completed), [0]);
+        assert_eq!(tab_rows(&entries, Status::Paused), [2]);
+        assert_eq!((entries[0].list, [entries[1].list, entries[2].list]), (new, others));
+    }
+
+    #[test]
     fn textos_da_lista() {
         let mut e = Entry {
             anime: Anime {
@@ -408,18 +434,16 @@ mod tests {
                 next_airing: None,
                 upcoming: false,
             },
-            status: Status::Current,
-            progress: 5,
-            score: Some(8.5),
+            list: ListEntry { status: Status::Current, progress: 5, score: Some(8.5) },
             premiere: None,
         };
         let utc = chrono::Utc;
         assert_eq!(progress_text(&e), "5 de 12 · nota 8,5");
         assert_eq!(date_text(&e, 2026, &utc), None);
         e.anime.episodes = None;
-        e.score = None;
+        e.list.score = None;
         assert_eq!(progress_text(&e), "Episódio 5");
-        e.progress = 0;
+        e.list.progress = 0;
         assert_eq!(progress_text(&e), "Não começou");
         e.premiere = Some(StartDate { year: Some(2027), month: Some(1), day: Some(12) });
         assert_eq!(date_text(&e, 2026, &utc).as_deref(), Some("Estreia 12/01/2027"));

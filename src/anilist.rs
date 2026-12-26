@@ -1,7 +1,7 @@
-//! Login no AniList: URL de autorização, token, quem está conectado e a lista da pessoa.
+//! Login no AniList: URL de autorização, token, quem está conectado, a lista da pessoa e a escrita nela.
 use std::collections::HashSet;
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::meta::{Anime, Media};
 
@@ -58,7 +58,7 @@ pub struct AnimeStats {
     pub mean_score: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Status {
     Current,
@@ -69,6 +69,21 @@ pub enum Status {
     Repeating,
 }
 
+impl Status {
+    pub const ALL: [Status; 6] = [Status::Current, Status::Planning, Status::Completed, Status::Paused, Status::Dropped, Status::Repeating];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Current => "Assistindo",
+            Status::Planning => "Planejando",
+            Status::Completed => "Completos",
+            Status::Paused => "Pausados",
+            Status::Dropped => "Abandonados",
+            Status::Repeating => "Revendo",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
 pub struct StartDate {
     pub year: Option<i32>,
@@ -76,12 +91,59 @@ pub struct StartDate {
     pub day: Option<u32>,
 }
 
-pub struct Entry {
-    pub anime: Anime,
+/// O que a pessoa tem na lista para um anime.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ListEntry {
     pub status: Status,
     pub progress: u32,
     /// De 0 a 10.
     pub score: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    Status(Status),
+    Progress { progress: u32, status: Status },
+    /// `scoreRaw`, de 0 a 100; 0 tira a nota.
+    Score(u8),
+}
+
+pub fn mark(current: Option<ListEntry>, episode: u32, total: Option<u32>) -> Change {
+    let status = match current.map(|e| e.status) {
+        Some(s @ (Status::Completed | Status::Repeating)) => s,
+        _ if total == Some(episode) => Status::Completed,
+        _ => Status::Current,
+    };
+    Change::Progress { progress: episode, status }
+}
+
+pub fn unmark(current: ListEntry) -> Change {
+    let status = if current.status == Status::Completed { Status::Current } else { current.status };
+    Change::Progress { progress: current.progress.saturating_sub(1), status }
+}
+
+/// Nota digitada (0 a 10, no máximo uma casa) como `scoreRaw`; vazio é 0.
+pub fn parse_score(text: &str) -> Option<u8> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(0);
+    }
+    let (int, tenth) = text.split_once([',', '.']).unwrap_or((text, "0"));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(int) || !digits(tenth) || tenth.len() != 1 {
+        return None;
+    }
+    let raw = int.parse::<u32>().ok()?.checked_mul(10)?.checked_add(tenth.parse().ok()?)?;
+    u8::try_from(raw).ok().filter(|r| *r <= 100)
+}
+
+pub fn raw_score(score: Option<f64>) -> u8 {
+    score.map_or(0, |s| (s * 10.0).round() as u8)
+}
+
+pub struct Entry {
+    pub anime: Anime,
+    pub list: ListEntry,
     /// Só de anime que ainda não estreou.
     pub premiere: Option<StartDate>,
 }
@@ -121,10 +183,37 @@ struct List {
 }
 #[derive(Deserialize)]
 struct RawEntry {
+    #[serde(flatten)]
+    list: RawListEntry,
+    media: Option<ListMedia>,
+}
+#[derive(Deserialize)]
+struct RawListEntry {
     status: Option<Status>,
     progress: Option<u32>,
     score: Option<f64>,
-    media: Option<ListMedia>,
+}
+
+impl RawListEntry {
+    fn entry(self) -> Option<ListEntry> {
+        Some(ListEntry { status: self.status?, progress: self.progress.unwrap_or(0), score: self.score.filter(|s| *s > 0.0) })
+    }
+}
+
+#[derive(Deserialize)]
+struct EntryData {
+    #[serde(rename = "Media")]
+    media: Option<EntryMedia>,
+}
+#[derive(Deserialize)]
+struct EntryMedia {
+    #[serde(rename = "mediaListEntry")]
+    entry: Option<RawListEntry>,
+}
+#[derive(Deserialize)]
+struct SaveData {
+    #[serde(rename = "SaveMediaListEntry")]
+    saved: Option<RawListEntry>,
 }
 #[derive(Deserialize)]
 struct ListMedia {
@@ -166,19 +255,38 @@ fn parse_list(status: u16, body: &str) -> Result<Vec<Entry>, AuthError> {
         .into_iter()
         .flat_map(|l| l.entries)
         .filter_map(|e| {
-            let (status, m) = (e.status?, e.media?);
+            let (list, m) = (e.list.entry()?, e.media?);
             let anime = Anime::from(m.media);
             let premiere = m.start_date.filter(|_| anime.upcoming);
-            Some(Entry {
-                anime,
-                status,
-                progress: e.progress.unwrap_or(0),
-                score: e.score.filter(|s| *s > 0.0),
-                premiere,
-            })
+            Some(Entry { anime, list, premiere })
         })
         .filter(|e| seen.insert(e.anime.id))
         .collect())
+}
+
+fn parse_entry(status: u16, body: &str) -> Result<Option<ListEntry>, AuthError> {
+    let media = parse_data::<EntryData>(status, body)?.media.ok_or_else(|| unexpected(status))?;
+    // Entrada sem status não vira "fora da lista": marcar por cima apagaria o progresso dela.
+    media.entry.map(|e| e.entry().ok_or_else(|| unexpected(status))).transpose()
+}
+
+fn parse_saved(status: u16, body: &str) -> Result<ListEntry, AuthError> {
+    parse_data::<SaveData>(status, body)?.saved.and_then(RawListEntry::entry).ok_or_else(|| unexpected(status))
+}
+
+fn save_request(media_id: i64, change: Change) -> serde_json::Value {
+    let (declared, args, mut variables) = match change {
+        Change::Status(status) => ("$status:MediaListStatus", "status:$status", serde_json::json!({ "status": status })),
+        Change::Progress { progress, status } => (
+            "$progress:Int,$status:MediaListStatus",
+            "progress:$progress,status:$status",
+            serde_json::json!({ "progress": progress, "status": status }),
+        ),
+        Change::Score(score) => ("$score:Int", "scoreRaw:$score", serde_json::json!({ "score": score })),
+    };
+    variables["id"] = media_id.into();
+    let query = format!("mutation($id:Int,{declared}){{SaveMediaListEntry(mediaId:$id,{args}){{status progress score(format:POINT_10_DECIMAL)}}}}");
+    serde_json::json!({ "query": query, "variables": variables })
 }
 
 async fn post(http: &reqwest::Client, token: &Token, body: serde_json::Value) -> Result<(u16, String), AuthError> {
@@ -199,6 +307,23 @@ async fn post(http: &reqwest::Client, token: &Token, body: serde_json::Value) ->
 const VIEWER_QUERY: &str = "query{Viewer{id name avatar{medium} statistics{anime{count episodesWatched minutesWatched meanScore}}}}";
 
 const LIST_QUERY: &str = "query($id:Int){MediaListCollection(userId:$id,type:ANIME,sort:UPDATED_TIME_DESC){lists{entries{status progress score(format:POINT_10_DECIMAL) media{id title{romaji english} episodes status startDate{year month day} nextAiringEpisode{episode airingAt} coverImage{medium}}}}}}";
+
+const ENTRY_QUERY: &str = "query($id:Int){Media(id:$id,type:ANIME){mediaListEntry{status progress score(format:POINT_10_DECIMAL)}}}";
+
+pub async fn entry(http: &reqwest::Client, token: &Token, media_id: i64) -> Result<Option<ListEntry>, AuthError> {
+    let (status, text) = post(http, token, serde_json::json!({ "query": ENTRY_QUERY, "variables": { "id": media_id } })).await?;
+    parse_entry(status, &text)
+}
+
+/// Escreve na conta da pessoa: só a partir de um clique dela. `before` é a entrada que ela tinha na tela.
+pub async fn save(http: &reqwest::Client, token: &Token, media_id: i64, before: Option<ListEntry>, change: Change) -> Result<ListEntry, AuthError> {
+    // Mudou em outro lugar com a tela aberta: gravar por cima perderia o progresso de lá.
+    if entry(http, token, media_id).await? != before {
+        return Err(AuthError::Other("Este anime mudou na sua lista do AniList. Confira e clique de novo.".into()));
+    }
+    let (status, text) = post(http, token, save_request(media_id, change)).await?;
+    parse_saved(status, &text)
+}
 
 pub async fn viewer(http: &reqwest::Client, token: &Token) -> Result<Viewer, AuthError> {
     let (status, text) = post(http, token, serde_json::json!({ "query": VIEWER_QUERY })).await?;
@@ -242,7 +367,7 @@ mod tests {
         assert_eq!((s.count, s.episodes_watched, s.minutes_watched, s.mean_score), (3, 40, 900, 73.37));
     }
 
-    fn entry(id: i64, status: &str) -> String {
+    fn list_item(id: i64, status: &str) -> String {
         format!(r#"{{"status":{status},"progress":2,"score":0,"media":{{"id":{id},"title":{{"romaji":"A{id}","english":null}},"episodes":12,"status":"RELEASING","startDate":{{"year":2026,"month":1,"day":1}},"nextAiringEpisode":null,"coverImage":{{"medium":"u{id}"}}}}}}"#)
     }
 
@@ -262,8 +387,8 @@ mod tests {
     #[test]
     fn anime_repetido_em_lista_personalizada_sai_uma_vez() {
         let body = collection(&[
-            ("Watching", r#""CURRENT""#, vec![entry(1, r#""CURRENT""#)]),
-            ("Favoritos", "null", vec![entry(1, r#""CURRENT""#), entry(2, r#""PAUSED""#)]),
+            ("Watching", r#""CURRENT""#, vec![list_item(1, r#""CURRENT""#)]),
+            ("Favoritos", "null", vec![list_item(1, r#""CURRENT""#), list_item(2, r#""PAUSED""#)]),
         ]);
         let ids: Vec<i64> = entries(&body).iter().map(|e| e.anime.id).collect();
         assert_eq!(ids, [1, 2]);
@@ -271,20 +396,20 @@ mod tests {
 
     #[test]
     fn status_vem_da_entrada_e_nao_da_lista() {
-        let body = collection(&[("Completed TV", r#""COMPLETED""#, vec![entry(1, r#""CURRENT""#), entry(2, r#""REPEATING""#)])]);
-        let status: Vec<Status> = entries(&body).iter().map(|e| e.status).collect();
+        let body = collection(&[("Completed TV", r#""COMPLETED""#, vec![list_item(1, r#""CURRENT""#), list_item(2, r#""REPEATING""#)])]);
+        let status: Vec<Status> = entries(&body).iter().map(|e| e.list.status).collect();
         assert_eq!(status, [Status::Current, Status::Repeating]);
     }
 
     #[test]
     fn entrada_sem_midia_ou_status_e_pulada() {
         let no_media = r#"{"status":"CURRENT","progress":1,"score":5,"media":null}"#.to_string();
-        let body = collection(&[("x", "null", vec![no_media, entry(1, "null"), entry(2, r#""DROPPED""#)])]);
+        let body = collection(&[("x", "null", vec![no_media, list_item(1, "null"), list_item(2, r#""DROPPED""#)])]);
         let list = entries(&body);
         assert_eq!(list.len(), 1);
-        assert_eq!((list[0].anime.id, list[0].status, list[0].progress), (2, Status::Dropped, 2));
+        assert_eq!((list[0].anime.id, list[0].list.status, list[0].list.progress), (2, Status::Dropped, 2));
         assert_eq!((list[0].anime.cover.as_str(), list[0].anime.episodes), ("u2", Some(12)));
-        assert_eq!((list[0].score, list[0].premiere), (None, None));
+        assert_eq!((list[0].list.score, list[0].premiere), (None, None));
     }
 
     #[test]
@@ -294,7 +419,7 @@ mod tests {
         let list = entries(body);
         assert_eq!(list[0].premiere, Some(StartDate { year: Some(2027), month: Some(1), day: None }));
         assert_eq!(list[0].anime.next_airing, Some(crate::meta::Airing { episode: 1, airing_at: 1798300800 }));
-        assert_eq!((list[0].anime.title.as_str(), list[0].score), ("B", Some(8.5)));
+        assert_eq!((list[0].anime.title.as_str(), list[0].list.score), ("B", Some(8.5)));
         assert!(list[0].anime.upcoming);
     }
 
@@ -306,6 +431,98 @@ mod tests {
         for (status, body) in [(429, "{}"), (500, "<html></html>"), (200, r#"{"data":{"MediaListCollection":null}}"#)] {
             assert!(matches!(parse_list(status, body), Err(AuthError::Other(_))), "{status} {body}");
         }
+    }
+
+    fn have(status: Status, progress: u32) -> Option<ListEntry> {
+        Some(ListEntry { status, progress, score: Some(8.0) })
+    }
+
+    #[test]
+    fn cada_mudanca_manda_so_os_proprios_campos() {
+        let cases = [
+            (Change::Status(Status::Paused), "$id:Int,$status:MediaListStatus", "mediaId:$id,status:$status", serde_json::json!({ "id": 9, "status": "PAUSED" })),
+            (
+                Change::Progress { progress: 5, status: Status::Current },
+                "$id:Int,$progress:Int,$status:MediaListStatus",
+                "mediaId:$id,progress:$progress,status:$status",
+                serde_json::json!({ "id": 9, "progress": 5, "status": "CURRENT" }),
+            ),
+            (Change::Score(87), "$id:Int,$score:Int", "mediaId:$id,scoreRaw:$score", serde_json::json!({ "id": 9, "score": 87 })),
+            (Change::Score(0), "$id:Int,$score:Int", "mediaId:$id,scoreRaw:$score", serde_json::json!({ "id": 9, "score": 0 })),
+        ];
+        for (change, declared, args, variables) in cases {
+            let request = save_request(9, change);
+            assert_eq!(request["variables"], variables, "{change:?}");
+            assert_eq!(
+                request["query"],
+                format!("mutation({declared}){{SaveMediaListEntry({args}){{status progress score(format:POINT_10_DECIMAL)}}}}"),
+                "{change:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn marcar_segue_a_tabela() {
+        let to = |progress, status| Change::Progress { progress, status };
+        assert_eq!(mark(None, 5, Some(12)), to(5, Status::Current));
+        assert_eq!(mark(None, 12, Some(12)), to(12, Status::Completed));
+        assert_eq!(mark(None, 12, None), to(12, Status::Current));
+        for status in [Status::Current, Status::Planning, Status::Paused, Status::Dropped] {
+            assert_eq!(mark(have(status, 2), 5, Some(12)), to(5, Status::Current), "{status:?}");
+            assert_eq!(mark(have(status, 2), 12, Some(12)), to(12, Status::Completed), "{status:?}");
+            assert_eq!(mark(have(status, 2), 12, None), to(12, Status::Current), "{status:?}");
+        }
+        for status in [Status::Completed, Status::Repeating] {
+            assert_eq!(mark(have(status, 2), 5, Some(12)), to(5, status), "{status:?}");
+            assert_eq!(mark(have(status, 2), 12, Some(12)), to(12, status), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn desmarcar_tira_exatamente_um() {
+        let after = |status, progress| unmark(have(status, progress).unwrap());
+        assert_eq!(after(Status::Completed, 12), Change::Progress { progress: 11, status: Status::Current });
+        for status in [Status::Current, Status::Planning, Status::Paused, Status::Dropped, Status::Repeating] {
+            assert_eq!(after(status, 5), Change::Progress { progress: 4, status }, "{status:?}");
+        }
+        assert_eq!(after(Status::Current, 0), Change::Progress { progress: 0, status: Status::Current });
+    }
+
+    #[test]
+    fn nota_digitada() {
+        for (text, raw) in [("8,5", 85), ("8.5", 85), (" 10 ", 100), ("10,0", 100), ("0", 0), ("", 0), ("8,7", 87), ("0,1", 1)] {
+            assert_eq!(parse_score(text), Some(raw), "{text:?}");
+        }
+        for text in ["-1", "10,1", "11", "8,55", "8,", ",5", "+8", "8,5,1", "oito", "99999999999"] {
+            assert_eq!(parse_score(text), None, "{text:?}");
+        }
+        for raw in 0..=100u8 {
+            assert_eq!(raw_score((raw > 0).then(|| f64::from(raw) / 10.0)), raw);
+        }
+    }
+
+    #[test]
+    fn entrada_de_um_anime() {
+        let ok = |body| parse_entry(200, body).ok();
+        assert_eq!(ok(r#"{"data":{"Media":{"mediaListEntry":null}}}"#), Some(None));
+        assert_eq!(
+            ok(r#"{"data":{"Media":{"mediaListEntry":{"status":"PAUSED","progress":3,"score":7.5}}}}"#),
+            Some(Some(ListEntry { status: Status::Paused, progress: 3, score: Some(7.5) }))
+        );
+        assert_eq!(ok(r#"{"data":{"Media":{"mediaListEntry":{"status":null,"progress":3,"score":0}}}}"#), None);
+        let bad = r#"{"data":null,"errors":[{"message":"Invalid token","status":400}]}"#;
+        assert!(matches!(parse_entry(400, bad), Err(AuthError::Invalid)));
+        assert!(matches!(parse_entry(401, "{}"), Err(AuthError::Invalid)));
+        for status in [404, 429, 500] {
+            assert!(matches!(parse_entry(status, r#"{"data":{"Media":null}}"#), Err(AuthError::Other(_))), "{status}");
+        }
+    }
+
+    #[test]
+    fn resposta_de_salvar() {
+        let body = r#"{"data":{"SaveMediaListEntry":{"status":"COMPLETED","progress":12,"score":0}}}"#;
+        assert_eq!(parse_saved(200, body).ok(), Some(ListEntry { status: Status::Completed, progress: 12, score: None }));
+        assert!(matches!(parse_saved(200, r#"{"data":{"SaveMediaListEntry":null}}"#), Err(AuthError::Other(_))));
     }
 
     #[test]
