@@ -1,3 +1,4 @@
+pub mod account;
 pub mod episodes;
 pub mod groups;
 pub mod player_view;

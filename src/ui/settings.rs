@@ -8,10 +8,12 @@ use gpui_component::{
 
 use crate::{
     app::{Nagare, Shared},
-    cache, ui,
+    cache,
+    ui::{self, account::AccountView},
 };
 
 pub struct SettingsView {
+    account: Entity<AccountView>,
     shared: Shared,
     root: WeakEntity<Nagare>,
     input: Entity<InputState>,
@@ -29,7 +31,8 @@ impl SettingsView {
             }
         });
         let allow_upload = shared.db.allow_upload();
-        SettingsView { shared, root, input, allow_upload, _sub }
+        let account = cx.new(|cx| AccountView::new(shared.clone(), window, cx));
+        SettingsView { account, shared, root, input, allow_upload, _sub }
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -95,6 +98,7 @@ impl Render for SettingsView {
                     })))
                     .child(div().text_xl().child("Configurações")),
             )
+            .child(self.account.clone())
             .child(
                 div()
                     .flex()

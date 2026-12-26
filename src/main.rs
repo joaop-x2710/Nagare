@@ -2,6 +2,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
+mod anilist;
 mod app;
 mod cache;
 mod db;
