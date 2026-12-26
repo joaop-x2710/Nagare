@@ -39,6 +39,6 @@ O repositório do mpv-anime-build é MIT, mas reúne shaders, scripts e fontes d
 - **api.ani.zip**: títulos, numeração e datas de episódios. API de terceiros sem contrato com o projeto.
 - **Nyaa** (nyaa.si): feed RSS público.
 - **IMDb** (datasets.imdbws.com): os arquivos `title.episode` e `title.ratings`, só para uso pessoal e não comercial, sem republicação. Baixados direto da origem pelo app, só quando se abre um anime. Information courtesy of IMDb (https://www.imdb.com). Used with permission.
-- **Fribb/anime-lists** (github.com/Fribb/anime-lists): a correspondência entre o AniList e o IMDb, sob a licença ODbL 1.0. Também baixada direto da origem, nada dela vai no repositório nem no executável.
+- **Fribb/anime-lists** (github.com/Fribb/anime-lists): a correspondência entre o AniList, o IMDb e o AniDB, sob a licença ODbL 1.0. Também baixada direto da origem, nada dela vai no repositório nem no executável.
 
 Os arquivos em `tests/fixtures/` são sintéticos: imitam só o formato das respostas desses serviços, com títulos, nomes de grupo e hashes inventados. Nenhum dado real deles está no repositório.

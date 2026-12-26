@@ -389,23 +389,24 @@ impl EpisodeData {
 /// Anime recente pode existir no ani.zip sem a ligação com o AniList: aí vale o id do AniDB.
 pub async fn episode_data(http: &reqwest::Client, anilist_id: i64, anidb: Option<u32>) -> EpisodeData {
     let data = mappings(http, &format!("anilist_id={anilist_id}")).await;
-    match anidb {
-        Some(anidb) if data.is_empty() => mappings(http, &format!("anidb_id={anidb}")).await,
+    let data = match (&data, anidb) {
+        (Some(empty), Some(anidb)) if empty.is_empty() => mappings(http, &format!("anidb_id={anidb}")).await,
         _ => data,
-    }
+    };
+    data.unwrap_or_default()
 }
 
 /// Sem o ani.zip o app volta a decidir pelo título do release, e título, data e imagem são enfeite: qualquer erro vira mapa vazio.
-async fn mappings(http: &reqwest::Client, id: &str) -> EpisodeData {
+/// `None` = sem resposta: tentar outro id só dobraria a espera.
+async fn mappings(http: &reqwest::Client, id: &str) -> Option<EpisodeData> {
     let url = format!("https://api.ani.zip/mappings?{id}");
-    let text = async { http.get(url).send().await?.error_for_status()?.text().await }.await;
-    let Ok(text) = text else { return EpisodeData::default() };
-    EpisodeData {
+    let text = http.get(url).send().await.ok()?.text().await.ok()?;
+    Some(EpisodeData {
         titles: parse_episode_titles(&text).unwrap_or_default(),
         keys: parse_episode_keys(&text).unwrap_or_default(),
         dates: parse_episode_dates(&text).unwrap_or_default(),
         images: parse_episode_images(&text).unwrap_or_default(),
-    }
+    })
 }
 
 #[cfg(test)]

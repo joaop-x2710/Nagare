@@ -231,6 +231,8 @@ impl Session {
             let _ = this.update_in(cx, |this, window, cx| {
                 match deleted {
                     Ok(()) => {
+                        // quem leu o login antes de ele ser apagado responde para uma conta que já saiu
+                        this.new_generation();
                         this.write_cache(&shared, None, cx);
                         this.account = Account::SignedOut;
                     }
