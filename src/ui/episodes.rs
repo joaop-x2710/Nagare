@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use gpui::{Context, SharedString, Task, WeakEntity, Window, div, prelude::*, px, rgba};
+use chrono::{Datelike as _, Local};
+use gpui::{Context, Entity, SharedString, Task, WeakEntity, Window, div, prelude::*, px, rgba};
 use gpui_component::{
     ActiveTheme as _,
     button::{Button, ButtonVariants as _},
@@ -8,10 +9,11 @@ use gpui_component::{
 
 use crate::{
     app::{Nagare, Shared},
+    date,
     meta::{self, Anime, EpKey},
     nyaa::{self, Candidate},
     release,
-    ui,
+    ui::{self, library::LibraryView},
 };
 
 /// Nenhum grupo liberado tem o episódio: o usuário escolhe um dos outros, ou nada baixa.
@@ -28,6 +30,11 @@ pub struct EpisodesView {
     anime: Anime,
     titles: HashMap<u32, String>,
     keys: HashMap<u32, EpKey>,
+    dates: HashMap<u32, String>,
+    /// Progresso no AniList: conta como assistido na tela, sem ir pro banco.
+    progress: u32,
+    /// De onde a pessoa veio, pro "Voltar".
+    library: Option<Entity<LibraryView>>,
     watched: HashSet<u32>,
     busy: Option<u32>,
     status: Option<SharedString>,
@@ -36,23 +43,43 @@ pub struct EpisodesView {
 }
 
 impl EpisodesView {
-    pub fn new(shared: Shared, root: WeakEntity<Nagare>, anime: Anime, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        shared: Shared,
+        root: WeakEntity<Nagare>,
+        anime: Anime,
+        progress: u32,
+        library: Option<Entity<LibraryView>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (http, id) = (shared.http.clone(), anime.id);
-        let titles = shared.net(async move { meta::episode_titles(&http, id).await });
-        let http = shared.http.clone();
-        let fetched = shared.net(async move { meta::episode_keys(&http, id).await });
+        let fetched = shared.net(async move { meta::episode_data(&http, id).await });
         cx.spawn_in(window, async move |this, cx| {
-            let titles = titles.await;
-            let fetched = fetched.await;
+            let data = fetched.await;
             let _ = this.update(cx, |this, cx| {
-                this.titles = titles;
-                this.keys = fetched;
+                this.titles = data.titles;
+                this.keys = data.keys;
+                this.dates = data.dates.into_iter().filter_map(|(n, d)| Some((n, date::air_date(&d, &Local)?))).collect();
                 cx.notify();
             });
         })
         .detach();
         let watched = shared.db.watched_episodes(anime.id).into_iter().collect();
-        EpisodesView { shared, root, anime, titles: HashMap::new(), keys: HashMap::new(), watched, busy: None, status: None, fora: None, task: None }
+        EpisodesView {
+            shared,
+            root,
+            anime,
+            titles: HashMap::new(),
+            keys: HashMap::new(),
+            dates: HashMap::new(),
+            progress,
+            library,
+            watched,
+            busy: None,
+            status: None,
+            fora: None,
+            task: None,
+        }
     }
 
     pub fn refresh_watched(&mut self, cx: &mut Context<Self>) {
@@ -244,9 +271,10 @@ impl Render for EpisodesView {
                 }))
                 .child(div().w(px(40.)).text_color(muted_fg).child(format!("{ep:02}")))
                 .child(div().flex_1().text_ellipsis().child(title))
-                .child(div().text_sm().text_color(muted_fg).child(if busy {
+                .children(self.dates.get(&ep).map(|d| div().text_sm().text_color(muted_fg).child(d.clone())))
+                .child(div().w(px(100.)).flex_shrink_0().text_sm().text_color(muted_fg).child(if busy {
                     "Procurando..."
-                } else if self.watched.contains(&ep) {
+                } else if ep <= self.progress || self.watched.contains(&ep) {
                     "Assistido"
                 } else {
                     ""
@@ -257,9 +285,15 @@ impl Render for EpisodesView {
             .items_center()
             .gap_4()
             .child(Button::new("voltar").ghost().label("Voltar").on_click(cx.listener(|this, _, _, cx| {
-                let _ = this.root.update(cx, |root, cx| root.show_search(cx));
+                let library = this.library.clone();
+                let _ = this.root.update(cx, |root, cx| root.close_episodes(library, cx));
             })))
             .child(div().text_xl().child(self.anime.title.clone()));
+        let next = self.anime.next_airing.and_then(|a| {
+            let when = date::date_time(a.airing_at, Local::now().year(), &Local)?;
+            Some(format!("Episódio {} sai {when}", a.episode))
+        });
+        let next = next.or_else(|| self.anime.upcoming.then(|| "Ainda não estreou.".to_string()));
         div()
             .size_full()
             .relative()
@@ -268,6 +302,7 @@ impl Render for EpisodesView {
             .gap_4()
             .p_6()
             .child(header)
+            .children(next.map(|n| div().text_sm().text_color(muted_fg).child(n)))
             .children(self.status.clone().map(|s| div().text_color(muted_fg).child(s)))
             .child(div().id("episodios").flex_1().overflow_y_scroll().children(rows))
             .children(self.fora.as_ref().map(|f| self.render_fora(f, cx)))
@@ -358,6 +393,7 @@ mod tests {
             cover: String::new(),
             episodes: None,
             next_airing: None,
+            upcoming: false,
         }
     }
 

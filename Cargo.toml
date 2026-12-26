@@ -17,6 +17,7 @@ regex = "=1.13.1"
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls"] }
 quick-xml = "=0.42.0"
 anyhow = "=1.0.104"
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 rusqlite = { version = "=0.43.0", features = ["bundled"] }

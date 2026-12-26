@@ -20,7 +20,10 @@ use crate::{
     player::{host::Host, mpv::{Mpv, MpvEvent}},
     setup,
     torrent::Engine,
-    ui::{self, episodes::EpisodesView, groups::GroupsView, player_view::PlayerView, search::SearchView, settings::SettingsView},
+    ui::{
+        self, episodes::EpisodesView, groups::GroupsView, library::LibraryView, player_view::PlayerView, search::SearchView,
+        settings::SettingsView,
+    },
 };
 
 /// O que todas as telas usam. Barato de clonar.
@@ -69,6 +72,7 @@ fn mpv_exe() -> PathBuf {
 
 pub enum Screen {
     Search,
+    Library(Entity<LibraryView>),
     Episodes(Entity<EpisodesView>),
     Player(Entity<PlayerView>),
     Groups(Entity<GroupsView>),
@@ -114,6 +118,12 @@ impl Nagare {
         cx.notify();
     }
 
+    pub fn open_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (shared, root) = (self.shared.clone(), cx.weak_entity());
+        self.screen = Screen::Library(cx.new(|cx| LibraryView::new(shared, root, window, cx)));
+        cx.notify();
+    }
+
     pub fn open_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (shared, root) = (self.shared.clone(), cx.weak_entity());
         self.screen = Screen::Groups(cx.new(|cx| GroupsView::new(shared, root, window, cx)));
@@ -126,9 +136,19 @@ impl Nagare {
         cx.notify();
     }
 
-    pub fn open_episodes(&mut self, anime: Anime, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn open_episodes(&mut self, anime: Anime, progress: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let library = match &self.screen {
+            Screen::Library(l) => Some(l.clone()),
+            _ => None,
+        };
         let (shared, root) = (self.shared.clone(), cx.weak_entity());
-        self.screen = Screen::Episodes(cx.new(|cx| EpisodesView::new(shared, root, anime, window, cx)));
+        self.screen = Screen::Episodes(cx.new(|cx| EpisodesView::new(shared, root, anime, progress, library, window, cx)));
+        cx.notify();
+    }
+
+    /// Volta dos episódios pra lista da pessoa (ou pra busca, se não veio dela).
+    pub fn close_episodes(&mut self, library: Option<Entity<LibraryView>>, cx: &mut Context<Self>) {
+        self.screen = library.map_or(Screen::Search, Screen::Library);
         cx.notify();
     }
 
@@ -204,6 +224,7 @@ impl Nagare {
             cover: String::new(),
             episodes: Some(1),
             next_airing: None,
+            upcoming: false,
         };
         self.open_player(anime, 1, None, vec![Candidate { item, release }], Vec::new(), 0, false, window, cx);
     }
@@ -302,6 +323,7 @@ impl Render for Nagare {
             .child(teclas)
             .child(match &self.screen {
                 Screen::Search => self.search.clone().into_any_element(),
+                Screen::Library(l) => l.clone().into_any_element(),
                 Screen::Episodes(e) => e.clone().into_any_element(),
                 Screen::Player(p) => p.clone().into_any_element(),
                 Screen::Groups(g) => g.clone().into_any_element(),

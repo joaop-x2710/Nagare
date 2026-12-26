@@ -11,7 +11,7 @@ use crate::{
     ui,
 };
 
-const KEY: &str = "nagare:anilist";
+pub(crate) const KEY: &str = "nagare:anilist";
 const USER: &str = "anilist";
 
 enum State {

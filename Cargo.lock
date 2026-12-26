@@ -4511,6 +4511,7 @@ name = "nagare"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "getrandom 0.4.3",
  "gpui-component",
  "gpui-pre",

@@ -12,20 +12,31 @@ pub struct Anime {
     pub english: Option<String>,
     pub cover: String,
     pub episodes: Option<u32>,
-    pub next_airing: Option<u32>,
+    pub next_airing: Option<Airing>,
+    /// Ainda não estreou: o total de episódios é só o previsto.
+    pub upcoming: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Airing {
+    pub episode: u32,
+    /// Segundo Unix, em UTC.
+    #[serde(rename = "airingAt")]
+    pub airing_at: i64,
 }
 
 impl Anime {
     /// Episódios que já saíram.
     pub fn available(&self) -> u32 {
         match (self.next_airing, self.episodes) {
-            (Some(n), _) => n.saturating_sub(1),
+            (Some(n), _) => n.episode.saturating_sub(1),
+            (None, _) if self.upcoming => 0,
             (None, e) => e.unwrap_or(0),
         }
     }
 }
 
-const SEARCH_QUERY: &str = "query($q:String){Page(perPage:20){media(search:$q,type:ANIME){id title{romaji english} episodes nextAiringEpisode{episode} coverImage{large}}}}";
+const SEARCH_QUERY: &str = "query($q:String){Page(perPage:20){media(search:$q,type:ANIME){id title{romaji english} episodes status nextAiringEpisode{episode airingAt} coverImage{large}}}}";
 
 #[derive(Deserialize)]
 struct SearchResponse {
@@ -41,10 +52,11 @@ struct Page {
     media: Vec<Media>,
 }
 #[derive(Deserialize)]
-struct Media {
+pub struct Media {
     id: i64,
     title: MediaTitle,
     episodes: Option<u32>,
+    status: Option<String>,
     #[serde(rename = "nextAiringEpisode")]
     next_airing: Option<Airing>,
     #[serde(rename = "coverImage")]
@@ -56,31 +68,30 @@ struct MediaTitle {
     english: Option<String>,
 }
 #[derive(Deserialize)]
-struct Airing {
-    episode: u32,
-}
-#[derive(Deserialize)]
 struct Cover {
+    #[serde(alias = "medium")]
     large: Option<String>,
 }
 
 pub fn parse_search(json: &str) -> Result<Vec<Anime>> {
     let r: SearchResponse = serde_json::from_str(json).context("resposta do AniList inválida")?;
-    Ok(r.data.page.media
-        .into_iter()
-        .map(|m| {
-            let romaji = m.title.romaji.unwrap_or_default();
-            Anime {
-                id: m.id,
-                title: m.title.english.clone().unwrap_or_else(|| romaji.clone()),
-                romaji,
-                english: m.title.english,
-                cover: m.cover.large.unwrap_or_default(),
-                episodes: m.episodes,
-                next_airing: m.next_airing.map(|a| a.episode),
-            }
-        })
-        .collect())
+    Ok(r.data.page.media.into_iter().map(Anime::from).collect())
+}
+
+impl From<Media> for Anime {
+    fn from(m: Media) -> Self {
+        let romaji = m.title.romaji.unwrap_or_default();
+        Anime {
+            id: m.id,
+            title: m.title.english.clone().unwrap_or_else(|| romaji.clone()),
+            romaji,
+            english: m.title.english,
+            cover: m.cover.large.unwrap_or_default(),
+            episodes: m.episodes,
+            next_airing: m.next_airing,
+            upcoming: m.status.as_deref() == Some("NOT_YET_RELEASED"),
+        }
+    }
 }
 
 pub async fn search_anime(http: &reqwest::Client, q: &str) -> Result<Vec<Anime>> {
@@ -104,6 +115,8 @@ struct EpisodeInfo {
     episode: Option<u32>,
     #[serde(rename = "absoluteEpisodeNumber")]
     absolute: Option<u32>,
+    #[serde(rename = "airDateUtc")]
+    air_date: Option<String>,
 }
 
 /// Identidade de um episódio no TVDB: temporada, número na temporada e número absoluto.
@@ -134,18 +147,33 @@ pub fn parse_episode_keys(json: &str) -> Result<HashMap<u32, EpKey>> {
         .collect())
 }
 
-/// Sem o ani.zip o app volta a decidir pelo título do release: qualquer erro vira mapa vazio.
-pub async fn episode_keys(http: &reqwest::Client, anilist_id: i64) -> HashMap<u32, EpKey> {
-    let url = format!("https://api.ani.zip/mappings?anilist_id={anilist_id}");
-    let text = async { http.get(url).send().await?.error_for_status()?.text().await }.await;
-    text.ok().and_then(|t| parse_episode_keys(&t).ok()).unwrap_or_default()
+pub fn parse_episode_dates(json: &str) -> Result<HashMap<u32, String>> {
+    let m: Mappings = serde_json::from_str(json).context("resposta do ani.zip inválida")?;
+    Ok(m.episodes
+        .into_iter()
+        .filter_map(|(n, e)| Some((n.parse().ok()?, e.air_date?)))
+        .collect())
 }
 
-/// Título de episódio é enfeite: qualquer erro vira mapa vazio.
-pub async fn episode_titles(http: &reqwest::Client, anilist_id: i64) -> HashMap<u32, String> {
+/// O que o ani.zip sabe dos episódios de um anime.
+#[derive(Default)]
+pub struct EpisodeData {
+    pub titles: HashMap<u32, String>,
+    pub keys: HashMap<u32, EpKey>,
+    /// `airDateUtc` como veio.
+    pub dates: HashMap<u32, String>,
+}
+
+/// Sem o ani.zip o app volta a decidir pelo título do release, e título e data são enfeite: qualquer erro vira mapa vazio.
+pub async fn episode_data(http: &reqwest::Client, anilist_id: i64) -> EpisodeData {
     let url = format!("https://api.ani.zip/mappings?anilist_id={anilist_id}");
     let text = async { http.get(url).send().await?.error_for_status()?.text().await }.await;
-    text.ok().and_then(|t| parse_episode_titles(&t).ok()).unwrap_or_default()
+    let Ok(text) = text else { return EpisodeData::default() };
+    EpisodeData {
+        titles: parse_episode_titles(&text).unwrap_or_default(),
+        keys: parse_episode_keys(&text).unwrap_or_default(),
+        dates: parse_episode_dates(&text).unwrap_or_default(),
+    }
 }
 
 #[cfg(test)]
@@ -169,9 +197,9 @@ mod tests {
 
     #[test]
     fn parse_busca_com_episodio_no_ar() {
-        let json = r#"{"data":{"Page":{"media":[{"id":1,"title":{"romaji":"A","english":null},"episodes":null,"nextAiringEpisode":{"episode":8},"coverImage":{"large":"u"}}]}}}"#;
+        let json = r#"{"data":{"Page":{"media":[{"id":1,"title":{"romaji":"A","english":null},"episodes":null,"nextAiringEpisode":{"episode":8,"airingAt":1798300800},"coverImage":{"large":"u"}}]}}}"#;
         let r = parse_search(json).unwrap();
-        assert_eq!(r[0].next_airing, Some(8));
+        assert_eq!(r[0].next_airing, Some(Airing { episode: 8, airing_at: 1798300800 }));
         assert_eq!(r[0].available(), 7);
     }
 
@@ -185,10 +213,26 @@ mod tests {
             cover: String::new(),
             episodes,
             next_airing,
+            upcoming: false,
         };
+        let ep8 = Some(Airing { episode: 8, airing_at: 0 });
         assert_eq!(a(Some(26), None).available(), 26);
-        assert_eq!(a(Some(26), Some(8)).available(), 7);
+        assert_eq!(a(Some(26), ep8).available(), 7);
         assert_eq!(a(None, None).available(), 0);
+        assert_eq!(Anime { upcoming: true, ..a(Some(12), None) }.available(), 0);
+    }
+
+    #[test]
+    fn episodio_sem_data_nao_tira_a_dos_outros() {
+        let json = r#"{"episodes":{
+            "1":{"airDateUtc":"2016-04-04T13:30:00Z"},
+            "2":{"title":{"en":"sem data"}},
+            "3":{"airDateUtc":null},
+            "4":{"airDateUtc":"2016-04-25T13:30:00Z"}}}"#;
+        let d = parse_episode_dates(json).unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[&1], "2016-04-04T13:30:00Z");
+        assert_eq!(d[&4], "2016-04-25T13:30:00Z");
     }
 
     #[test]

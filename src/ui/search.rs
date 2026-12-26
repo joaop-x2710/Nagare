@@ -5,8 +5,8 @@ use std::{
 };
 
 use gpui::{
-    Context, Entity, Image, ImageFormat, ObjectFit, RenderImage, SharedString, Subscription, Task, WeakEntity,
-    Window, div, img, prelude::*, px,
+    Context, Entity, ObjectFit, RenderImage, SharedString, Subscription, Task, WeakEntity, Window, div, img,
+    prelude::*, px,
 };
 use gpui_component::{
     ActiveTheme as _,
@@ -17,6 +17,7 @@ use gpui_component::{
 use crate::{
     app::{Nagare, Shared},
     meta::Anime,
+    ui,
 };
 
 pub struct SearchView {
@@ -84,25 +85,11 @@ impl SearchView {
             if a.cover.is_empty() || self.covers.contains_key(&a.cover) {
                 continue;
             }
-            let (http, url) = (self.shared.http.clone(), a.cover.clone());
-            let bytes = self.shared.net(async move { http.get(&url).send().await?.error_for_status()?.bytes().await });
-            let (url, svg) = (a.cover.clone(), cx.svg_renderer());
+            let cover = ui::fetch_cover(&self.shared, a.cover.clone(), cx);
+            let url = a.cover.clone();
             cx.spawn(async move |this, cx| {
-                // Capa é enfeite: se falhar, o card fica só com o fundo.
-                let Ok(bytes) = bytes.await else { return };
-                let format = if bytes.starts_with(b"\x89PNG") {
-                    ImageFormat::Png
-                } else if bytes.starts_with(b"RIFF") {
-                    ImageFormat::Webp
-                } else {
-                    ImageFormat::Jpeg
-                };
-                // Decodifica aqui (não pelo `img(Arc<Image>)`): o cache de assets do GPUI nunca solta o que decodifica.
-                let decoded = cx
-                    .background_executor()
-                    .spawn(async move { Image::from_bytes(format, bytes.to_vec()).to_image_data(svg) })
-                    .await;
-                let Ok(image) = decoded else { return };
+                // Se falhar, o card fica só com o fundo.
+                let Some(image) = cover.await else { return };
                 let _ = this.update(cx, |this, cx| {
                     // chegou depois de uma busca nova: não fica guardada
                     if this.results.iter().any(|a| a.cover == url) {
@@ -131,7 +118,7 @@ impl Render for SearchView {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let Some(anime) = this.results.get(i).cloned() else { return };
-                    let _ = this.root.update(cx, |root, cx| root.open_episodes(anime, window, cx));
+                    let _ = this.root.update(cx, |root, cx| root.open_episodes(anime, 0, window, cx));
                 }))
                 .child(
                     div()
@@ -155,6 +142,9 @@ impl Render for SearchView {
                     .flex()
                     .gap_2()
                     .child(div().w(px(480.)).child(Input::new(&self.input).cleanable(true)))
+                    .child(Button::new("lista").ghost().label("Minha lista").on_click(cx.listener(|this, _, window, cx| {
+                        let _ = this.root.update(cx, |root, cx| root.open_library(window, cx));
+                    })))
                     .child(Button::new("grupos").ghost().label("Grupos").on_click(cx.listener(|this, _, window, cx| {
                         let _ = this.root.update(cx, |root, cx| root.open_groups(window, cx));
                     })))

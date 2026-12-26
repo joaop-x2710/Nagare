@@ -25,8 +25,8 @@ O repositório do mpv-anime-build é MIT, mas reúne shaders, scripts e fontes d
 
 ## Serviços de rede
 
-- **AniList** (graphql.anilist.co): busca pública e login opcional. Respeite os termos de uso da API.
-- **api.ani.zip**: títulos e numeração de episódios. API de terceiros sem contrato com o projeto.
+- **AniList** (graphql.anilist.co): busca pública, login opcional e, com o login, o perfil e as listas da própria conta. Respeite os termos de uso da API.
+- **api.ani.zip**: títulos, numeração e datas de episódios. API de terceiros sem contrato com o projeto.
 - **Nyaa** (nyaa.si): feed RSS público.
 
 Os arquivos em `tests/fixtures/` são sintéticos: imitam só o formato das respostas desses serviços, com títulos, nomes de grupo e hashes inventados. Nenhum dado real deles está no repositório.

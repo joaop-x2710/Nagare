@@ -5,6 +5,7 @@
 mod anilist;
 mod app;
 mod cache;
+mod date;
 mod db;
 mod meta;
 mod nyaa;
