@@ -112,12 +112,12 @@ pub struct HomeView {
     scroll: ScrollHandle,
     queue_scroll: ScrollHandle,
     rail: ScrollHandle,
-    _sub: Subscription,
+    _subs: [Subscription; 2],
 }
 
 impl HomeView {
     pub fn new(shared: Shared, root: WeakEntity<Nagare>, cx: &mut Context<Self>) -> Self {
-        let _sub = cx.observe(&shared.session, |this, session, cx| {
+        let session = cx.observe(&shared.session, |this, session, cx| {
             let generation = session.read(cx).generation;
             if generation != this.generation {
                 this.generation = generation;
@@ -126,6 +126,12 @@ impl HomeView {
                 this.selected = None;
             }
             this.load(cx);
+            cx.notify();
+        });
+        // o mapa chegou: quem veio vazio pode ter o id do AniDB agora
+        let imdb = cx.observe(&shared.imdb, |this, imdb, cx| {
+            let data = imdb.read(cx).data();
+            this.episodes.retain(|&id, d| d.as_ref().is_none_or(|d| !d.is_empty()) || data.anidb(id).is_none());
             cx.notify();
         });
         let generation = shared.session.read(cx).generation;
@@ -151,14 +157,14 @@ impl HomeView {
             scroll: ScrollHandle::new(),
             queue_scroll: ScrollHandle::new(),
             rail: ScrollHandle::new(),
-            _sub,
+            _subs: [session, imdb],
         }
     }
 
     pub fn visit(&mut self, cx: &mut Context<Self>) {
         self.positions = self.shared.db.all_positions();
         (self.trending_failed, self.airing_failed) = (false, false);
-        self.episodes.retain(|_, data| data.as_ref().is_some_and(|d| !d.titles.is_empty() || !d.images.is_empty()));
+        self.episodes.retain(|_, data| data.as_ref().is_some_and(|d| !d.is_empty()));
         self.load(cx);
         cx.notify();
     }
@@ -239,12 +245,16 @@ impl HomeView {
             return data.clone();
         }
         self.episodes.insert(id, None);
-        let http = self.shared.http.clone();
-        let fetched = self.shared.net(async move { meta::episode_data(&http, id).await });
+        let (http, anidb) = (self.shared.http.clone(), self.shared.imdb.read(cx).data().anidb(id));
+        let fetched = self.shared.net(async move { meta::episode_data(&http, id, anidb).await });
         cx.spawn(async move |this, cx| {
             let data = fetched.await;
             let _ = this.update(cx, |this, cx| {
-                this.episodes.insert(id, Some(Rc::new(data)));
+                if data.is_empty() && anidb.is_none() && this.shared.imdb.read(cx).data().anidb(id).is_some() {
+                    this.episodes.remove(&id);
+                } else {
+                    this.episodes.insert(id, Some(Rc::new(data)));
+                }
                 cx.notify();
             });
         })
@@ -637,9 +647,12 @@ impl HomeView {
             let id = anime.id;
             let session = self.shared.session.read(cx);
             let mine = session.data().and_then(|d| d.entries.iter().find(|e| e.anime.id == id));
+            let listed = mine.is_some();
             let (seen, status, score) = mine.map_or((0, Status::Planning, None), |e| (e.list.progress, e.list.status, e.list.score));
             let entry = Entry { anime, list: ListEntry { status, progress: seen, score }, ..Default::default() };
             let (left, right) = library::footer(&entry, now, &Local);
+            // fora da lista, a nota só aparece na página do anime
+            let rating = self.shared.imdb.read(cx).data().show(id).filter(|_| listed && right.is_none());
             let anime = entry.anime;
             let color = theme::tinta(anime.color.as_deref());
             let cover = art::picture(&self.shared.art, &anime.cover, color, rems(11.), rems(11. / 0.7), rems(0.875), window, cx);
@@ -671,7 +684,8 @@ impl HomeView {
                             .whitespace_nowrap()
                             .text_color(p.suave)
                             .child(left)
-                            .children(right),
+                            .children(right)
+                            .children(rating.map(|r| shape::imdb(("imdb", id as u64), r, ""))),
                     ),
             );
         }

@@ -402,6 +402,8 @@ impl SearchView {
             None => (facts, None),
         };
         let style = HighlightStyle { color: Some(p.acento), ..Default::default() };
+        // fora da lista, a nota só aparece na página do anime
+        let rating = status.and_then(|_| self.shared.imdb.read(cx).data().show(a.id));
         self.option(index, Choice::Anime(a.id), cx)
             .flex()
             .items_center()
@@ -424,6 +426,7 @@ impl SearchView {
                     ),
             )
             .children(status.map(|s| shape::badge(s.label(), false, cx).flex_shrink_0()))
+            .children(rating.map(|r| shape::imdb(("imdb", a.id as u64), r, "")))
             .into_any_element()
     }
 }

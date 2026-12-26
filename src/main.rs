@@ -7,6 +7,7 @@ mod app;
 mod cache;
 mod date;
 mod db;
+mod imdb;
 mod meta;
 mod nyaa;
 mod player;

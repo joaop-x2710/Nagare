@@ -18,6 +18,7 @@ use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::SetFocus};
 use crate::{
     cache,
     db::Db,
+    imdb::Imdb,
     meta::{Anime, EpKey},
     anilist::Status,
     nyaa::Candidate,
@@ -54,6 +55,7 @@ pub struct Shared {
     pub demo: bool,
     pub session: Entity<Session>,
     pub art: Entity<Art>,
+    pub imdb: Entity<Imdb>,
     last_request: Arc<tokio::sync::Mutex<Option<Instant>>>,
 }
 
@@ -138,7 +140,7 @@ pub struct Nagare {
     pub(crate) nav: u64,
     host: Rc<Host>,
     gpui_hwnd: isize,
-    _subs: [Subscription; 5],
+    _subs: [Subscription; 6],
 }
 
 impl Nagare {
@@ -148,7 +150,8 @@ impl Nagare {
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("runtime tokio"));
         let art = cx.new(|_| Art::new(http.clone(), rt.clone(), &dir));
         let session = cx.new(|_| Session::new());
-        let shared = Shared { http, rt, db, engine: Arc::default(), mpv: Arc::default(), dir: dir.clone(), demo, session, art, last_request: Arc::default() };
+        let imdb = cx.new(|_| Imdb::default());
+        let shared = Shared { http, rt, db, engine: Arc::default(), mpv: Arc::default(), dir: dir.clone(), demo, session, art, imdb, last_request: Arc::default() };
         let RawWindowHandle::Win32(h) = window.window_handle().expect("HWND da janela").as_raw() else {
             unreachable!("só Windows")
         };
@@ -158,6 +161,7 @@ impl Nagare {
         }
         shared.session.update(cx, |s, cx| s.open(&shared, window, cx));
         shared.art.update(cx, |a, cx| a.sweep_disk(cx));
+        shared.imdb.update(cx, |i, cx| i.open(&shared, cx));
         let root = cx.weak_entity();
         let home = cx.new(|cx| HomeView::new(shared.clone(), root.clone(), cx));
         home.update(cx, |h, cx| h.visit(cx));
@@ -166,6 +170,7 @@ impl Nagare {
             cx.observe(&search, |_, _, cx| cx.notify()),
             cx.observe(&shared.session, |_, _, cx| cx.notify()),
             cx.observe(&shared.art, |_, _, cx| cx.notify()),
+            cx.observe(&shared.imdb, |_, _, cx| cx.notify()),
             cx.observe_window_bounds(window, |_, window, cx| fit_text(window, cx)),
             // o ouvinte de tecla de um elemento só dispara com o foco dentro dele
             cx.observe_keystrokes(|this, e, window, cx| this.shortcut(e, window, cx)),

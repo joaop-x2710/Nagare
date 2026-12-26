@@ -1,13 +1,16 @@
 use gpui::{
-    App, Bounds, Div, ElementId, HitboxBehavior, Hsla, PathBuilder, Pixels, Point, Rems, SharedString, canvas, div, point,
+    App, Bounds, Div, ElementId, HitboxBehavior, Hsla, PathBuilder, Pixels, Point, Rems, SharedString, Stateful, canvas, div, point,
     prelude::*, px, rems, transparent_black, white,
 };
 use gpui_component::{
     Sizable as _, Theme,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    oklch,
+    tooltip::Tooltip,
 };
 
-use super::theme::Paleta;
+use super::{library, theme::Paleta};
+use crate::imdb::Rating;
 
 const APPLE: [[f32; 2]; 10] = [
     [1.528_664_8, 0.],
@@ -133,9 +136,57 @@ pub fn badge(text: impl Into<SharedString>, new: bool, cx: &App) -> Div {
         .child(text.into())
 }
 
+fn thousands(n: u32) -> String {
+    let digits = n.to_string();
+    digits.chars().enumerate().flat_map(|(i, c)| (i > 0 && (digits.len() - i).is_multiple_of(3)).then_some('.').into_iter().chain([c])).collect()
+}
+
+/// Estrela cheia: o Lucide só traz o contorno.
+fn star() -> Div {
+    let paint = canvas(
+        |_, _, _| {},
+        |b, _, window, _| {
+            let at = |i: usize| {
+                let angle = std::f32::consts::PI * (i as f32 / 5. - 0.5);
+                let r = if i.is_multiple_of(2) { 0.52 } else { 0.24 };
+                b.origin + point(b.size.width * (0.5 + r * angle.cos()), b.size.height * (0.54 + r * angle.sin()))
+            };
+            let mut path = PathBuilder::fill();
+            path.move_to(at(0));
+            (1..10).for_each(|i| path.line_to(at(i)));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, oklch(0.84, 0.13, 85.));
+            }
+        },
+    );
+    div().flex_shrink_0().size(rems(0.9375)).child(paint.size_full())
+}
+
+pub fn imdb(id: impl Into<ElementId>, rating: Rating, suffix: &'static str) -> Stateful<Div> {
+    let noun = if rating.votes == 1 { "voto" } else { "votos" };
+    let tip = SharedString::from(format!("Nota no IMDb, {} {noun}", thousands(rating.votes)));
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(rems(0.25))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .child(star())
+        .child(format!("{}{suffix}", library::decimal(f64::from(rating.tenths) / 10.)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn votos_com_ponto_de_milhar() {
+        assert_eq!([0, 7, 999, 1234, 62503, 1_000_000].map(thousands), ["0", "7", "999", "1.234", "62.503", "1.000.000"]);
+    }
 
     #[test]
     fn raio_cabe_no_menor_lado() {

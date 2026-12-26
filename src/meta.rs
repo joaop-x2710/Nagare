@@ -380,9 +380,24 @@ pub struct EpisodeData {
     pub images: HashMap<u32, String>,
 }
 
+impl EpisodeData {
+    pub fn is_empty(&self) -> bool {
+        self.titles.is_empty() && self.keys.is_empty() && self.images.is_empty()
+    }
+}
+
+/// Anime recente pode existir no ani.zip sem a ligação com o AniList: aí vale o id do AniDB.
+pub async fn episode_data(http: &reqwest::Client, anilist_id: i64, anidb: Option<u32>) -> EpisodeData {
+    let data = mappings(http, &format!("anilist_id={anilist_id}")).await;
+    match anidb {
+        Some(anidb) if data.is_empty() => mappings(http, &format!("anidb_id={anidb}")).await,
+        _ => data,
+    }
+}
+
 /// Sem o ani.zip o app volta a decidir pelo título do release, e título, data e imagem são enfeite: qualquer erro vira mapa vazio.
-pub async fn episode_data(http: &reqwest::Client, anilist_id: i64) -> EpisodeData {
-    let url = format!("https://api.ani.zip/mappings?anilist_id={anilist_id}");
+async fn mappings(http: &reqwest::Client, id: &str) -> EpisodeData {
+    let url = format!("https://api.ani.zip/mappings?{id}");
     let text = async { http.get(url).send().await?.error_for_status()?.text().await }.await;
     let Ok(text) = text else { return EpisodeData::default() };
     EpisodeData {

@@ -113,5 +113,6 @@ impl Render for SettingsView {
             .child(div().text_sm().text_color(muted_fg).child(
                 "Desligado por padrão. Ligado, o Nagare envia dados a outros usuários do torrent enquanto baixa, o que conta como distribuição. Vale na próxima vez que você abrir o app.",
             ))
+            .child(div().mt_4().text_xs().text_color(muted_fg).child("Information courtesy of IMDb (https://www.imdb.com). Used with permission."))
     }
 }

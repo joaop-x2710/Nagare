@@ -136,7 +136,7 @@ pub struct LibraryView {
     tab_focus: [FocusHandle; TABS],
     scroll: VirtualListScrollHandle,
     tag_scroll: ScrollHandle,
-    _subs: [Subscription; 4],
+    _subs: [Subscription; 5],
 }
 
 fn status_of(tab: usize) -> Option<Status> {
@@ -156,6 +156,12 @@ impl LibraryView {
         let tag_search = cx.new(|cx| InputState::new(window, cx).placeholder("Procurar gênero ou tag"));
         let year = cx.new(|_| SliderState::new());
         let _subs = [
+            // notas novas só mudam a posição de alguém nesta ordem
+            cx.observe(&shared.imdb, |this, _, cx| {
+                if this.order == Order::Imdb {
+                    this.changed(cx);
+                }
+            }),
             cx.observe(&shared.session, |this, _, cx| {
                 this.refresh(cx);
                 cx.notify();
@@ -215,7 +221,7 @@ impl LibraryView {
         let years = self.options.years;
         self.options = Rc::new(filters::options(entries));
         self.counts = std::array::from_fn(|tab| entries.iter().filter(|e| status_of(tab).is_none_or(|s| e.list.status == s)).count());
-        self.groups = filters::groups(entries, status_of(self.tab), &self.filters, self.order);
+        self.groups = filters::groups(entries, status_of(self.tab), &self.filters, self.order, self.shared.imdb.read(cx).data());
         if self.options.years != years {
             self.reset_year(cx);
         }
@@ -681,6 +687,7 @@ impl LibraryView {
             .when(columns.genres, |d| d.child(plain("Gêneros").w(gpui::relative(0.19)).h(rems(2.25)).flex().items_center()))
             .when(columns.format, |d| d.child(plain("Formato").w(rems(6.5)).h(rems(2.25)).flex().items_center()))
             .when(columns.year, |d| d.child(plain("Ano").w(rems(5.)).h(rems(2.25)).flex().items_center()))
+            .child(cell(5., sort(Order::Imdb, "IMDb", cx)))
             .child(cell(6.5, sort(Order::Score, "Sua nota", cx)))
             .child(cell(15.5, sort(Order::Progress, "Progresso", cx)))
             .child(cell(8.5, sort(date_order, date_label, cx)))
@@ -700,6 +707,7 @@ impl LibraryView {
         let format = a.format.as_deref().map(format_label).unwrap_or_default().to_string();
         let year = a.start.and_then(|d| d.year).map(|y| y.to_string()).unwrap_or_default();
         let score = e.list.score.map(decimal);
+        let rating = self.shared.imdb.read(cx).data().show(id);
         let date = date_cell(e, self.order, &Local);
         let notes = e.notes.clone().map(SharedString::from);
         let progress = total.map_or(seen.to_string(), |t| format!("{seen} de {t}"));
@@ -768,6 +776,7 @@ impl LibraryView {
                 .when(columns.genres, |d| d.child(div().flex_shrink_0().w(gpui::relative(0.19)).px(rems(0.75)).truncate().child(genres)))
                 .when(columns.format, |d| d.child(text(6.5, format)))
                 .when(columns.year, |d| d.child(text(5., year)))
+                .child(div().flex_shrink_0().w(rems(5.)).px(rems(0.625)).flex().children(rating.map(|r| shape::imdb(("imdb", id as u64), r, ""))))
                 .child(div().flex_shrink_0().w(rems(6.5)).px(rems(0.75)).font_weight(FontWeight::BOLD).text_color(p.texto).children(score))
                 .child(
                     div()
@@ -797,6 +806,7 @@ impl LibraryView {
         let ratio = (seen > 0 && e.list.status != Status::Completed)
             .then(|| seen as f32 / a.episodes.unwrap_or_else(|| a.aired(seen, now)).max(1) as f32);
         let (left, right) = footer(e, now, &Local);
+        let rating = self.shared.imdb.read(cx).data().show(id).filter(|_| right.is_none());
         let notes = e.notes.clone().map(SharedString::from);
 
         let focus = window.use_keyed_state(("obra", id as u64), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
@@ -844,7 +854,8 @@ impl LibraryView {
                         .whitespace_nowrap()
                         .text_color(p.suave)
                         .child(left)
-                        .children(right),
+                        .children(right)
+                        .children(rating.map(|r| shape::imdb(("imdb", id as u64), r, ""))),
                 )
                 .into_any_element(),
         )

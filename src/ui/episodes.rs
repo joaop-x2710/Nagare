@@ -25,6 +25,7 @@ use crate::{
     anilist::{self, AuthError, Change, ListEntry, Status},
     app::{Nagare, Screen, Shared},
     date,
+    imdb,
     meta::{self, Anime, EpKey},
     nyaa::{self, Candidate},
     release,
@@ -103,6 +104,8 @@ struct Metrics {
     columns: u32,
     count: u32,
     rem: f32,
+    /// A maior nota do IMDb entre os episódios que já saíram.
+    top: u8,
 }
 
 pub struct EpisodesView {
@@ -130,7 +133,9 @@ pub struct EpisodesView {
     open_at: bool,
     /// A faixa da pergunta está neste desenho: a lista virtual precisa da altura antes.
     asked: bool,
-    _subs: [Subscription; 3],
+    _subs: [Subscription; 4],
+    /// O ani.zip respondeu sem nada, e o id do AniDB ainda não era conhecido.
+    empty: bool,
     watched: HashSet<u32>,
     busy: Option<u32>,
     /// Episódio pedido antes de o ani.zip responder: a busca no Nyaa precisa da chave dele.
@@ -149,23 +154,7 @@ impl EpisodesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (http, id) = (shared.http.clone(), anime.id);
-        let fetched = shared.net(async move { meta::episode_data(&http, id).await });
-        cx.spawn_in(window, async move |this, cx| {
-            let data = fetched.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.titles = data.titles;
-                this.keys = data.keys;
-                this.images = data.images;
-                this.dates = data.dates.into_iter().filter_map(|(n, d)| Some((n, date::air_date(&d, &Local)?))).collect();
-                if let Some(episode) = this.pending.take() {
-                    this.busy = None;
-                    this.play(episode, window, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let id = anime.id;
         let watched = shared.db.watched_episodes(anime.id).into_iter().collect();
         let positions = shared.db.positions(anime.id);
         let notes = shared.session.read(cx).data().and_then(|d| d.entries.iter().find(|e| e.anime.id == id)?.notes.clone());
@@ -199,6 +188,11 @@ impl EpisodesView {
                 }
                 cx.notify();
             }),
+            cx.observe_in(&shared.imdb, window, |this, _, window, cx| {
+                if this.empty && this.anidb(cx).is_some() {
+                    this.load_episodes(window, cx);
+                }
+            }),
         ];
         let mut view = EpisodesView {
             shared,
@@ -222,6 +216,7 @@ impl EpisodesView {
             open_at: true,
             asked: false,
             _subs,
+            empty: false,
             watched,
             busy: None,
             pending: None,
@@ -230,7 +225,47 @@ impl EpisodesView {
             task: None,
         };
         view.load_entry(window, cx);
+        view.load_episodes(window, cx);
         view
+    }
+
+    fn anidb(&self, cx: &App) -> Option<u32> {
+        self.shared.imdb.read(cx).data().anidb(self.anime.id)
+    }
+
+    fn load_episodes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.empty = false;
+        let (http, id, anidb) = (self.shared.http.clone(), self.anime.id, self.anidb(cx));
+        let fetched = self.shared.net(async move { meta::episode_data(&http, id, anidb).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let data = fetched.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if data.is_empty() && anidb.is_none() {
+                    // o mapa pode ter chegado enquanto o ani.zip respondia
+                    if this.anidb(cx).is_some() {
+                        return this.load_episodes(window, cx);
+                    }
+                    this.empty = true;
+                }
+                let page = imdb::Page {
+                    id,
+                    releasing: this.anime.status.as_deref() == Some("RELEASING"),
+                    recent: imdb::recent(&data.dates, &data.keys, chrono::Utc::now().timestamp()),
+                };
+                let shared = this.shared.clone();
+                shared.imdb.update(cx, |i, cx| i.visit(&shared, page, cx));
+                this.titles = data.titles;
+                this.keys = data.keys;
+                this.images = data.images;
+                this.dates = data.dates.into_iter().filter_map(|(n, d)| Some((n, date::air_date(&d, &Local)?))).collect();
+                if let Some(episode) = this.pending.take() {
+                    this.busy = None;
+                    this.play(episode, window, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn load_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -699,6 +734,7 @@ impl EpisodesView {
             facts.push(format!("{total} {noun}{each}"));
         }
         facts.extend(a.studio.clone());
+        let rating = self.shared.imdb.read(cx).data().show(a.id);
         let synopsis = self.synopsis.clone().map(|text| {
             let shown: SharedString = if self.expanded { text } else { text.replace('\n', " ").into() };
             item("sinopse", rems(0.5), cx)
@@ -733,6 +769,7 @@ impl EpisodesView {
                     .gap_y_1()
                     .my(rems(0.875))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .children(rating.map(|r| shape::imdb("imdb", r, " no IMDb")))
                     .children(facts.into_iter().map(|f| div().child(f))),
             )
             .children(synopsis)
@@ -893,6 +930,10 @@ impl EpisodesView {
                 .into_any_element();
         }
 
+        let rating = self.keys.get(&ep).and_then(|&k| self.shared.imdb.read(cx).data().episode(self.anime.id, k)).map(|r| {
+            let color = if r.tenths >= m.top { p.texto } else { p.suave };
+            shape::imdb(("imdb", ep as u64), r, "").line_height(rems(1.25)).text_color(color)
+        });
         let seen = ep <= progress || self.watched.contains(&ep);
         let current = ep == progress + 1;
         let paused = self.positions.get(&ep).and_then(|&(pos, dur)| resume(pos, dur)).filter(|_| current);
@@ -1009,7 +1050,15 @@ impl EpisodesView {
                 }
             }))
             .child(frame)
-            .child(div().mt_2().child(title(self.titles.get(&ep).cloned().unwrap_or_else(|| format!("Episódio {ep}")))))
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .items_start()
+                    .gap(rems(0.75))
+                    .child(title(self.titles.get(&ep).cloned().unwrap_or_else(|| format!("Episódio {ep}"))).flex_1().min_w_0())
+                    .children(rating),
+            )
             .child(small(under).mt(rems(0.125)))
             .into_any_element()
     }
@@ -1156,11 +1205,15 @@ impl Render for EpisodesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = chrono::Utc::now().timestamp();
         let progress = self.entry(cx).map_or(0, |e| e.progress);
-        let count = card_count(&self.anime, self.anime.aired(progress, now), now);
+        let aired = self.anime.aired(progress, now);
+        let count = card_count(&self.anime, aired, now);
+        // shortcut: percorre a série inteira a cada desenho, guardar o valor se um anime de mil episódios engasgar
+        let data = self.shared.imdb.read(cx).data();
+        let top = (1..=aired).filter_map(|n| data.episode(self.anime.id, *self.keys.get(&n)?)).map(|r| r.tenths).max().unwrap_or(0);
         let rem = f32::from(window.rem_size());
         let panel = f32::from(ui::panel_width(window));
         let (columns, card) = library::grid(panel - 3. * rem, 17. * rem, rem);
-        let m = Metrics { panel, card, columns: columns as u32, count, rem };
+        let m = Metrics { panel, card, columns: columns as u32, count, rem, top };
         let rows = if count == 0 { 2 } else { count.div_ceil(m.columns) as usize + 3 };
         self.asked = self.asking(cx).is_some();
         let sizes: Rc<Vec<Size<Pixels>>> = Rc::new((0..rows).map(|r| size(px(panel), px(self.row_height(r, rows, m)))).collect());

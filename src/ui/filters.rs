@@ -2,6 +2,7 @@ use std::{cmp::Reverse, collections::HashMap};
 
 use crate::{
     anilist::{Entry, Status},
+    imdb,
     meta::{Anime, FuzzyDate},
 };
 
@@ -10,6 +11,7 @@ pub enum Order {
     Title,
     #[default]
     Score,
+    Imdb,
     Progress,
     Updated,
     Added,
@@ -19,14 +21,15 @@ pub enum Order {
 }
 
 impl Order {
-    pub const ALL: [Order; 8] =
-        [Order::Title, Order::Score, Order::Progress, Order::Updated, Order::Added, Order::Started, Order::Completed, Order::Release];
+    pub const ALL: [Order; 9] =
+        [Order::Title, Order::Score, Order::Imdb, Order::Progress, Order::Updated, Order::Added, Order::Started, Order::Completed, Order::Release];
 
     /// O texto do menu, que também é o que fica guardado.
     pub fn label(self) -> &'static str {
         match self {
             Order::Title => "Título",
             Order::Score => "Sua nota",
+            Order::Imdb => "Nota no IMDb",
             Order::Progress => "Progresso",
             Order::Updated => "Atualizado por último",
             Order::Added => "Adicionado por último",
@@ -40,7 +43,7 @@ impl Order {
         Order::ALL.into_iter().find(|o| text == Some(o.label())).unwrap_or_default()
     }
 
-    fn value(self, e: &Entry) -> Option<i64> {
+    fn value(self, e: &Entry, imdb: &imdb::Data) -> Option<i64> {
         let date = |d: Option<FuzzyDate>| {
             let d = d?;
             Some(i64::from(d.year?) * 10_000 + i64::from(d.month.unwrap_or(0)) * 100 + i64::from(d.day.unwrap_or(0)))
@@ -48,6 +51,7 @@ impl Order {
         match self {
             Order::Title => Some(0),
             Order::Score => e.list.score.map(|s| (s * 10.) as i64),
+            Order::Imdb => imdb.show(e.anime.id).map(|r| r.tenths.into()),
             Order::Progress => Some(e.list.progress.into()),
             Order::Updated => Some(e.updated_at).filter(|t| *t > 0),
             Order::Added => Some(e.added_at).filter(|t| *t > 0),
@@ -142,10 +146,10 @@ pub fn options(entries: &[Entry]) -> Options {
     }
 }
 
-pub fn groups(entries: &[Entry], tab: Option<Status>, filters: &Filters, order: Order) -> Vec<(Status, Vec<usize>)> {
+pub fn groups(entries: &[Entry], tab: Option<Status>, filters: &Filters, order: Order, imdb: &imdb::Data) -> Vec<(Status, Vec<usize>)> {
     let mut rows: Vec<usize> = (0..entries.len()).filter(|&i| filters.passes(&entries[i].anime)).collect();
     rows.sort_by_cached_key(|&i| {
-        let value = order.value(&entries[i]);
+        let value = order.value(&entries[i], imdb);
         (value.is_none(), Reverse(value), fold(&entries[i].anime.title))
     });
     Status::ALL
@@ -190,7 +194,7 @@ pub fn country_label(country: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{anilist::ListEntry, meta::Tag};
+    use crate::{anilist::ListEntry, imdb::Data, meta::Tag};
 
     fn entry(title: &str, status: Status, score: Option<f64>) -> Entry {
         Entry {
@@ -251,7 +255,7 @@ mod tests {
             entry("Álfa", Status::Current, Some(8.)),
             entry("Charlie", Status::Current, Some(9.)),
         ];
-        let by = |order| groups(&entries, Some(Status::Current), &Filters::default(), order)[0].1.clone();
+        let by = |order| groups(&entries, Some(Status::Current), &Filters::default(), order, &Data::default())[0].1.clone();
         assert_eq!(by(Order::Score), [3, 2, 1, 0]);
         assert_eq!(by(Order::Title), [2, 0, 3, 1]);
         // sem data nenhuma, todos empatam e vale o título
@@ -264,23 +268,35 @@ mod tests {
         dated[1].list.progress = 3;
         dated[2].updated_at = 5;
         dated[0].added_at = 7;
-        let by = |order| groups(&dated, Some(Status::Current), &Filters::default(), order)[0].1.clone();
+        let by = |order| groups(&dated, Some(Status::Current), &Filters::default(), order, &Data::default())[0].1.clone();
         assert_eq!(by(Order::Started), [2, 1, 0]);
         assert_eq!(by(Order::Progress), [1, 0, 2]);
         assert_eq!(by(Order::Updated), [2, 0, 1]);
         assert_eq!(by(Order::Added), [0, 1, 2]);
         assert_eq!(Order::from_saved(Some("Lançamento")), Order::Release);
-        assert_eq!(Order::from_saved(Some("Nota no IMDb")), Order::Score);
+        assert_eq!(Order::from_saved(Some("Nota no IMDb")), Order::Imdb);
+        assert_eq!(Order::from_saved(Some("Popularidade")), Order::Score);
+    }
+
+    #[test]
+    fn ordem_por_imdb_com_empate_e_sem_nota() {
+        let mut entries = ["Beta", "Delta", "Álfa", "Charlie"].map(|t| entry(t, Status::Current, None));
+        for (i, e) in entries.iter_mut().enumerate() {
+            e.anime.id = i as i64 + 1;
+        }
+        // Beta sem nota vai para o fim; Delta e Álfa empatam e vale o título
+        let data = crate::imdb::tests::with_shows(&[(2, 80), (3, 80), (4, 91)]);
+        assert_eq!(groups(&entries, Some(Status::Current), &Filters::default(), Order::Imdb, &data)[0].1, [3, 2, 1, 0]);
     }
 
     #[test]
     fn grupos_de_todos_seguem_a_ordem_dos_status() {
         let entries =
             [entry("a", Status::Paused, None), entry("b", Status::Current, None), entry("c", Status::Current, Some(7.))];
-        let all = groups(&entries, None, &Filters::default(), Order::Score);
+        let all = groups(&entries, None, &Filters::default(), Order::Score, &Data::default());
         assert_eq!(all, [(Status::Current, vec![2, 1]), (Status::Paused, vec![0])]);
-        assert_eq!(groups(&entries, Some(Status::Paused), &Filters::default(), Order::Score), [(Status::Paused, vec![0])]);
-        assert!(groups(&entries, Some(Status::Dropped), &Filters::default(), Order::Score).is_empty());
+        assert_eq!(groups(&entries, Some(Status::Paused), &Filters::default(), Order::Score, &Data::default()), [(Status::Paused, vec![0])]);
+        assert!(groups(&entries, Some(Status::Dropped), &Filters::default(), Order::Score, &Data::default()).is_empty());
     }
 
     #[test]
