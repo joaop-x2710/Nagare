@@ -18,24 +18,50 @@ Quem distribuir um binário compilado deve incluir os textos de licença e os av
 
 Quem distribuir um binário compilado deve incluir os dois textos da OFL e o aviso do Lucide.
 
+## Anime4K (shaders embutidos no executável)
+
+Quinze shaders do [Anime4K](https://github.com/bloc97/Anime4K) v4.0.1, sem modificação, em `assets/shaders/`. Cada arquivo mantém o aviso de licença no topo. Os dois `AutoDownscalePre` são de domínio público (Unlicense); os outros treze são MIT:
+
+```
+MIT License
+
+Copyright (c) 2019 bloc97
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## gpui-pre-windows (cópia no repositório)
+
+`vendor/gpui-pre-windows` é uma cópia da crate [`gpui-pre-windows`](https://crates.io/crates/gpui-pre-windows) 0.3.12, Apache-2.0 (a licença acompanha a cópia), com uma linha mudada para a interface do app ficar por cima do vídeo.
+
 ## Baixado na máquina do usuário (primeira abertura do app e `scripts/setup-mpv.ps1`)
 
-Nada abaixo está neste repositório nem é redistribuído por ele. O app e o script baixam direto da origem (GitHub), em versão fixa, e montam a pasta `mpv\`. O mpv tem o SHA-256 conferido. O mpv-anime-build é fixado pelo commit:
+O mpv não está neste repositório nem é redistribuído por ele. O app e o script baixam direto da origem (GitHub), em versão fixa, conferem o SHA-256 e deixam só o `mpv.exe` na pasta `mpv\`.
 
 | Componente | Origem | Licença |
 |---|---|---|
 | mpv (build do shinchiro, `20261111`) | github.com/shinchiro/mpv-winbuild-cmake | GPL (o mpv é GPL-2.0-or-later; o build junta bibliotecas com licenças próprias) |
-| mpv-anime-build (commit `dfaf7df`: `mpv.conf`, `input.conf`, scripts, shaders, fontes) | github.com/Chinna95P/mpv-anime-build | MIT para o repositório. Os componentes dentro dele mantêm a licença de origem: uosc (LGPL-2.1), thumbfast (MPL-2.0), Anime4K (MIT), entre outros |
-
-O repositório do mpv-anime-build é MIT, mas reúne shaders, scripts e fontes de outros autores, cada um com a sua licença. Por isso o Nagare só baixa na máquina do usuário e nunca redistribui esse conjunto. Das fontes, o app e o script instalam apenas as de ícones e duas de licença aberta (uosc_icons, uosc_textures, Material-Design-Iconic-Font, fluent-system-icons, material-design-icons, Pacifico, Rosario). As demais, de licença incerta (por exemplo Microsoft Sans Serif e Anime Ace), ficam de fora. Quem empacotar o app com a pasta `mpv\` pronta deve conferir a licença de cada script e de cada shader antes de redistribuir.
-
-## Arquivos próprios que configuram o mpv
-
-`mpv-overlay/` (`nagare.conf`, `script-opts/anime-mode.conf`, `scripts/nagare-thumbs.lua`) é código do Nagare, `GPL-3.0-only`, e vai embutido no executável. O `nagare-thumbs.lua` só conversa com o thumbfast por `script-message`; não copia código dele.
 
 ## Serviços de rede
 
 - **AniList** (graphql.anilist.co): busca pública, login opcional e, com o login, o perfil e a leitura e edição da lista da própria conta. Respeite os termos de uso da API.
+- **AniSkip** (api.aniskip.com): tempos de abertura e encerramento, dados sob a licença [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/). O app pergunta pelo id do anime no MyAnimeList, o número do episódio e a duração do arquivo. Dá para desligar em "Configurações".
 - **api.ani.zip**: títulos, numeração e datas de episódios. API de terceiros sem contrato com o projeto.
 - **Nyaa** (nyaa.si): feed RSS público.
 - **IMDb** (datasets.imdbws.com): os arquivos `title.episode` e `title.ratings`, só para uso pessoal e não comercial, sem republicação. Baixados direto da origem pelo app, só quando se abre um anime. Information courtesy of IMDb (https://www.imdb.com). Used with permission.

@@ -8,12 +8,12 @@ use std::{
 };
 
 use gpui::{
-    Context, DispatchPhase, Entity, KeystrokeEvent, MouseButton, MouseDownEvent, NavigationDirection, Subscription, Window, canvas,
-    div, prelude::*, rems,
+    Context, DispatchPhase, Entity, KeystrokeEvent, MouseButton, MouseDownEvent, NavigationDirection, Subscription, Window,
+    WindowBackgroundAppearance, canvas, div, prelude::*, rems,
 };
 use gpui_component::Theme;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::{Foundation::HWND, UI::Input::KeyboardAndMouse::SetFocus};
+use windows::Win32::Foundation::HWND;
 
 use crate::{
     cache,
@@ -22,7 +22,7 @@ use crate::{
     meta::{Anime, EpKey},
     anilist::Status,
     nyaa::Candidate,
-    player::{Player, host::Host, mpv::MpvEvent},
+    player::{Player, host::Host, quality},
     session::Session,
     setup,
     torrent::Engine,
@@ -140,6 +140,8 @@ pub struct Nagare {
     pub(crate) nav: u64,
     host: Rc<Host>,
     gpui_hwnd: isize,
+    /// A pessoa entrou em tela cheia com o player aberto: o Voltar dele sai.
+    player_fullscreen: bool,
     _subs: [Subscription; 6],
 }
 
@@ -155,7 +157,7 @@ impl Nagare {
             unreachable!("só Windows")
         };
         let host = Rc::new(Host::new(HWND(h.hwnd.get() as *mut _)).expect("janela do vídeo"));
-        let player = Arc::new(Player::new(mpv_exe(), host.hwnd().0 as isize));
+        let player = Arc::new(Player::new(mpv_exe(), host.hwnd().0 as isize, &dir));
         let shared = Shared { http, rt, db, engine: Arc::default(), player, dir: dir.clone(), demo, session, art, imdb, last_request: Arc::default() };
         if !demo {
             start_backend(shared.clone(), dir, window, cx);
@@ -186,6 +188,7 @@ impl Nagare {
             nav: 0,
             host,
             gpui_hwnd: h.hwnd.get(),
+            player_fullscreen: false,
             _subs,
         }
     }
@@ -291,12 +294,27 @@ impl Nagare {
     }
 
     fn shortcut(&mut self, e: &KeystrokeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let mods = e.keystroke.modifiers;
+        // o "?" chega como Shift + "/" em alguns teclados
+        let key = if e.keystroke.key_char.as_deref() == Some("?") { "?" } else { e.keystroke.key.as_str() };
+        // o Tab é uma ação do kit: a barra escondida tem que voltar para o foco ter onde parar
+        if key == "tab"
+            && let Some(player) = self.player()
+        {
+            return player.update(cx, |p, cx| p.poke(cx));
+        }
         // alguém já usou a tecla: o Esc que fecha um menu não sai da tela cheia
         if e.action.is_some() {
             return;
         }
-        let (mods, fullscreen) = (e.keystroke.modifiers, window.is_fullscreen());
-        match e.keystroke.key.as_str() {
+        if !(mods.control || mods.alt || mods.platform)
+            && let Some(player) = self.player()
+            && player.update(cx, |p, cx| p.key(key, window, cx))
+        {
+            return cx.stop_propagation();
+        }
+        let fullscreen = window.is_fullscreen();
+        match key {
             "left" if mods.alt => self.back(window, cx),
             "k" if mods.control && self.player().is_none() => self.open_search(window, cx),
             "f11" => self.set_fullscreen(!fullscreen, window, cx),
@@ -306,18 +324,18 @@ impl Nagare {
         cx.stop_propagation();
     }
 
-    fn set_fullscreen(&self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn set_fullscreen(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.player_fullscreen = on && self.player().is_some();
         if window.is_fullscreen() != on {
             window.toggle_fullscreen();
         }
-        let player = self.shared.player.clone();
-        cx.background_executor()
-            .spawn(async move {
-                if let Some(mpv) = player.current() {
-                    mpv.set_fullscreen(on);
-                }
-            })
-            .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn leave_player_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.player_fullscreen {
+            self.set_fullscreen(false, window, cx);
+        }
     }
 
     fn player(&self) -> Option<Entity<PlayerView>> {
@@ -341,7 +359,7 @@ impl Nagare {
         }
     }
 
-    pub fn close_player(&mut self, cx: &mut Context<Self>) {
+    pub fn close_player(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.player().is_none() || !self.history.back() {
             return;
         }
@@ -349,7 +367,19 @@ impl Nagare {
             e.update(cx, |e, cx| e.refresh_watched(cx));
         }
         self.nav += 1;
+        window.set_background_appearance(WindowBackgroundAppearance::Opaque);
+        theme::see_through(false, cx);
         cx.notify();
+        // o vídeo só some depois que a tela seguinte foi desenhada, senão a área de trabalho pisca atrás
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(200)).await;
+            let _ = this.update(cx, |this, _| {
+                if this.player().is_none() {
+                    this.host.show(false);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_player(
@@ -364,47 +394,31 @@ impl Nagare {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // com o player aberto é a mesma entidade que troca: com duas, o `stop` atrasado do antigo pararia o novo
+        if let Some(player) = self.player() {
+            let root = cx.weak_entity();
+            return window.defer(cx, move |window, cx| {
+                // a pessoa pode ter voltado antes
+                if root.upgrade().is_some_and(|r| r.read(cx).player().is_some_and(|p| p == player)) {
+                    player.update(cx, |p, cx| p.switch(episode, target, releases, other_seasons, idx, auto, window, cx));
+                }
+            });
+        }
         let episodes = match self.history.current() {
             Screen::Episodes(e) => Some(e.clone()),
             _ => None,
         };
         let (shared, root, host) = (self.shared.clone(), cx.weak_entity(), self.host.clone());
         let player = cx.new(|cx| {
-            let mut p = PlayerView::new(shared, root, host, episodes, anime, episode, target, releases, other_seasons, auto);
+            let mut p = PlayerView::new(shared, root, host, episodes, anime, episode, target, releases, other_seasons, auto, window, cx);
             p.start(idx, window, cx);
             p
         });
+        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+        theme::see_through(true, cx);
+        let focus = player.read(cx).focus_handle();
+        window.focus(&focus, cx);
         self.go(Screen::Player(player), cx);
-    }
-
-    /// O mpv (tecla f, duplo clique, uosc, Esc) pede tela cheia por `fullscreen`; quem muda a janela é o GPUI.
-    fn watch_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let player = self.shared.player.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let mut events = None;
-            loop {
-                cx.background_executor().timer(Duration::from_millis(100)).await;
-                let Some(rx) = &events else {
-                    let player = player.clone();
-                    events = cx.background_executor().spawn(async move { player.current().map(|m| m.events()) }).await;
-                    continue;
-                };
-                let got: Vec<_> = rx.try_iter().collect();
-                if got.contains(&MpvEvent::Shutdown) {
-                    events = None;
-                }
-                let want = got.into_iter().filter_map(|e| if let MpvEvent::Fullscreen(f) = e { Some(f) } else { None }).next_back();
-                if let Some(want) = want {
-                    let _ = this.update_in(cx, |_, window, cx| {
-                        if window.is_fullscreen() != want {
-                            window.toggle_fullscreen();
-                            cx.notify();
-                        }
-                    });
-                }
-            }
-        })
-        .detach();
     }
 
     /// Caminho escondido de teste (só debug): `NAGARE_DEBUG_TORRENT=<url do .torrent>` toca direto.
@@ -425,7 +439,7 @@ fn start_backend(shared: Shared, dir: PathBuf, window: &mut Window, cx: &mut Con
         let baixar = s.player.exe.starts_with(&mpv_dir) && setup::needs_install(&mpv_dir);
         if baixar {
             let _ = this.update_in(cx, |_, window, cx| {
-                ui::toast("Baixando o player pela primeira vez (cerca de 70 MB). O app abre quando terminar.", window, cx);
+                ui::toast("Baixando o player pela primeira vez (cerca de 35 MB). O app abre quando terminar.", window, cx);
             });
         }
         let erro = cx
@@ -437,6 +451,7 @@ fn start_backend(shared: Shared, dir: PathBuf, window: &mut Window, cx: &mut Con
                     Err(e) => Some(format!("Não consegui baixar o player: {e}. Rode scripts\\setup-mpv.ps1 ou tente de novo mais tarde.")),
                     Ok(()) => s.player.open().err().map(|e| format!("{e:#}")),
                 };
+                let shader_erro = quality::install(&dir.join("shaders")).err().map(|e| format!("Não consegui preparar a melhoria de imagem: {e}"));
                 let engine_erro = match Engine::start(dir.join("anime-cache"), s.db.allow_upload()) {
                     Ok(engine) => {
                         cache::sweep(&s.db, &engine, cache::cap_bytes(s.db.cache_cap_gb()));
@@ -445,11 +460,10 @@ fn start_backend(shared: Shared, dir: PathBuf, window: &mut Window, cx: &mut Con
                     }
                     Err(e) => Some(format!("Não consegui iniciar o torrent: {e}")),
                 };
-                mpv_erro.or(engine_erro)
+                mpv_erro.or(engine_erro).or(shader_erro)
             })
             .await;
         let _ = this.update_in(cx, |this, window, cx| {
-            this.watch_fullscreen(window, cx);
             if let Some(e) = erro {
                 ui::toast(e, window, cx);
             } else if cfg!(debug_assertions)
@@ -475,7 +489,6 @@ impl Render for Nagare {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shared.art.update(cx, |a, _| a.next_frame());
         let p = Paleta::get(cx);
-        let (hwnd, demo) = (self.gpui_hwnd, self.shared.demo);
         let root = cx.weak_entity();
         let mouse_back = canvas(
             |_, _, _| {},
@@ -513,17 +526,8 @@ impl Render for Nagare {
             .relative()
             .flex()
             .flex_col()
-            .bg(p.moldura)
+            .when(!player, |d| d.bg(p.moldura))
             .text_color(p.texto)
-            // Clicar no GPUI não tira o foco Win32 do mpv sozinho: o teclado volta pra janela do GPUI.
-            // (Clique no vídeo cai no host, que dá o foco ao mpv.)
-            .capture_any_mouse_down(move |_, _, _| {
-                if !demo {
-                    unsafe {
-                        let _ = SetFocus(Some(HWND(hwnd as *mut _)));
-                    }
-                }
-            })
             .child(mouse_back)
             .children(bar)
             .child(body)

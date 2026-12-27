@@ -89,6 +89,16 @@ fn waiting<Tz: TimeZone>(a: &Anime, aired: u32, now: i64, year: i32, tz: &Tz) ->
     }
 }
 
+/// Uma linha da lista de episódios do player.
+pub struct PanelEp {
+    pub image: String,
+    pub title: Option<String>,
+    pub seen: bool,
+    pub paused: Option<f32>,
+    /// `Some` = ainda não saiu: quando sai.
+    pub airs: Option<String>,
+}
+
 /// Nenhum grupo liberado tem o episódio: o usuário escolhe um dos outros, ou nada baixa.
 struct Fora {
     episode: u32,
@@ -116,6 +126,7 @@ pub struct EpisodesView {
     keys: HashMap<u32, EpKey>,
     dates: HashMap<u32, String>,
     images: HashMap<u32, String>,
+    mal_id: Option<i64>,
     positions: HashMap<u32, (f64, f64)>,
     /// O progresso daqui conta como assistido na tela, sem ir pro banco.
     account: Account,
@@ -202,6 +213,7 @@ impl EpisodesView {
             keys: HashMap::new(),
             dates: HashMap::new(),
             images: HashMap::new(),
+            mal_id: None,
             positions,
             account: Account::Loading,
             synopsis: None,
@@ -257,6 +269,7 @@ impl EpisodesView {
                 this.titles = data.titles;
                 this.keys = data.keys;
                 this.images = data.images;
+                this.mal_id = data.mal_id;
                 this.dates = data.dates.into_iter().filter_map(|(n, d)| Some((n, date::air_date(&d, &Local)?))).collect();
                 if let Some(episode) = this.pending.take() {
                     this.busy = None;
@@ -392,6 +405,68 @@ impl EpisodesView {
         }
     }
 
+    /// Quantos episódios a lista tem.
+    pub fn count(&self, cx: &App) -> u32 {
+        let now = chrono::Utc::now().timestamp();
+        let progress = self.entry(cx).map_or(0, |e| e.progress);
+        card_count(&self.anime, self.anime.aired(progress, now), now)
+    }
+
+    /// (vistos, total) para o topo do painel do player.
+    pub fn seen_count(&self, cx: &App) -> (u32, u32) {
+        let progress = self.entry(cx).map_or(0, |e| e.progress);
+        let count = self.count(cx);
+        let seen = (1..=count).filter(|&ep| self.seen(ep, progress)).count() as u32;
+        (seen, self.anime.episodes.unwrap_or(count))
+    }
+
+    pub fn panel_ep(&self, ep: u32, cx: &App) -> PanelEp {
+        let now = chrono::Utc::now().timestamp();
+        let progress = self.entry(cx).map_or(0, |e| e.progress);
+        let (image, title) = self.episode_art(ep);
+        PanelEp {
+            image: image.unwrap_or_default(),
+            title,
+            seen: self.seen(ep, progress),
+            paused: self.paused(ep, progress).map(|(ratio, _)| ratio),
+            airs: (ep > self.anime.aired(progress, now)).then(|| self.airs()),
+        }
+    }
+
+    fn seen(&self, ep: u32, progress: u32) -> bool {
+        ep <= progress || self.watched.contains(&ep)
+    }
+
+    /// Onde parou, só no próximo a ver.
+    fn paused(&self, ep: u32, progress: u32) -> Option<(f32, u32)> {
+        self.positions.get(&ep).and_then(|&(pos, dur)| resume(pos, dur)).filter(|_| ep == progress + 1)
+    }
+
+    fn airs(&self) -> String {
+        self.anime
+            .next_airing
+            .and_then(|a| date::date_time(a.airing_at, chrono::Datelike::year(&Local::now()), &Local))
+            .map_or("Sem data".to_string(), |when| format!("Sai {when}"))
+    }
+
+    pub fn busy(&self) -> Option<u32> {
+        self.busy
+    }
+
+    /// Esperando a pessoa liberar um grupo.
+    pub fn asks_release(&self) -> bool {
+        self.fora.is_some()
+    }
+
+    pub fn cancel_search(&mut self, cx: &mut Context<Self>) {
+        (self.task, self.busy, self.pending) = (None, None, None);
+        cx.notify();
+    }
+
+    pub fn mal_id(&self) -> Option<i64> {
+        self.mal_id
+    }
+
     pub fn episode_art(&self, episode: u32) -> (Option<String>, Option<String>) {
         (self.images.get(&episode).cloned(), self.titles.get(&episode).cloned())
     }
@@ -434,15 +509,23 @@ impl EpisodesView {
                 Ok("fim") => self.open_player(episode, Vec::new(), Vec::new(), 0, false, window, cx),
                 Ok("faixa") => self.ask_about(episode, cx),
                 Ok(video) if std::path::Path::new(video).is_file() => {
-                    let title = format!("[Demo] {} - {episode:02} (1080p)", self.anime.romaji);
-                    let release = release::parse(&title);
-                    let item = nyaa::Item { title, torrent_url: video.into(), ..Default::default() };
-                    self.open_player(episode, vec![Candidate { item, release }], Vec::new(), 0, false, window, cx)
+                    let releases = [("Demo", 1080, 58, "1,4 GiB"), ("GrupoB", 720, 1, "700 MiB"), ("GrupoC", 1080, 0, "1,3 GiB")]
+                        .map(|(group, height, seeders, size)| {
+                            let title = format!("[{group}] {} - {episode:02} ({height}p)", self.anime.romaji);
+                            let release = release::parse(&title);
+                            let item = nyaa::Item { title, torrent_url: video.into(), seeders, size: size.into(), ..Default::default() };
+                            Candidate { item, release }
+                        });
+                    self.open_player(episode, releases.into(), Vec::new(), 0, true, window, cx)
                 }
                 _ => ui::toast("Modo de demonstração: sem torrent.", window, cx),
             };
         }
+        if self.busy == Some(episode) {
+            return;
+        }
         self.busy = Some(episode);
+        self.fora = None;
         let (http, groups, queries) = (self.shared.http.clone(), self.shared.db.groups(), queries(&self.anime, episode));
         let ids = ids(&self.anime);
         let target = self.keys.get(&episode).copied();
@@ -507,7 +590,12 @@ impl EpisodesView {
         let page = cx.entity();
         let _ = self.root.update(cx, |root, cx| {
             // a pessoa pode ter saído desta página enquanto o Nyaa respondia
-            if matches!(root.history.current(), Screen::Episodes(e) if *e == page) {
+            let here = match root.history.current() {
+                Screen::Episodes(e) => *e == page,
+                Screen::Player(p) => p.read(cx).is_for(&page),
+                _ => false,
+            };
+            if here {
                 root.open_player(anime, episode, target, releases, other_seasons, idx, auto, window, cx);
             }
         });
@@ -563,7 +651,7 @@ pub fn display_order(list: &[Candidate]) -> Vec<usize> {
     order
 }
 
-fn badge(r: &release::Release) -> Option<String> {
+pub(crate) fn badge(r: &release::Release) -> Option<String> {
     if r.special {
         return Some("OVA".into());
     }
@@ -631,7 +719,7 @@ fn heading(text: &'static str) -> Div {
 }
 
 impl EpisodesView {
-    fn entry(&self, cx: &Context<Self>) -> Option<ListEntry> {
+    fn entry(&self, cx: &App) -> Option<ListEntry> {
         match self.account {
             Account::Ready(entry) => entry,
             Account::SignedOut => None,
@@ -912,11 +1000,7 @@ impl EpisodesView {
         let title = |text: String| div().line_clamp(2).text_ellipsis().line_height(rems(1.25)).font_weight(FontWeight::SEMIBOLD).child(text);
 
         if ep > self.anime.aired(progress, now) {
-            let when = self
-                .anime
-                .next_airing
-                .and_then(|a| date::date_time(a.airing_at, chrono::Datelike::year(&Local::now()), &Local))
-                .map_or("Sem data".to_string(), |when| format!("Sai {when}"));
+            let when = self.airs();
             return div()
                 .flex_shrink_0()
                 .w(w)
@@ -940,9 +1024,9 @@ impl EpisodesView {
             let color = if r.tenths >= m.top { p.texto } else { p.suave };
             shape::imdb(("imdb", ep as u64), r, "").line_height(rems(1.25)).text_color(color)
         });
-        let seen = ep <= progress || self.watched.contains(&ep);
+        let seen = self.seen(ep, progress);
         let current = ep == progress + 1;
-        let paused = self.positions.get(&ep).and_then(|&(pos, dur)| resume(pos, dur)).filter(|_| current);
+        let paused = self.paused(ep, progress);
         let focus = window.use_keyed_state(("ep", ep as u64), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
         let within = focus.contains_focused(window, cx);
         let ring = focus.is_focused(window) && window.last_input_was_keyboard();

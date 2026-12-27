@@ -14,6 +14,7 @@ mod player;
 mod release;
 mod session;
 mod setup;
+mod skip;
 mod torrent;
 mod ui;
 

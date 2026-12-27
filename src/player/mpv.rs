@@ -25,11 +25,153 @@ use windows::Win32::System::Threading::{CREATE_SUSPENDED, OpenThread, ResumeThre
 
 const IPC_TIMEOUT: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MpvEvent {
     EndFile,
-    Fullscreen(bool),
+    /// O arquivo não abriu (ou quebrou no meio). `entry` é o número que o `load` devolveu.
+    Failed { entry: i64, error: String },
     Shutdown,
+}
+
+/// O que o mpv contou pelos eventos. Zera a cada arquivo, menos o que é do player (pausa, volume, área).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    pub pause: bool,
+    pub time: Option<f64>,
+    pub duration: Option<f64>,
+    pub volume: Option<f64>,
+    pub mute: bool,
+    /// paused-for-cache; `None` = o arquivo ainda está abrindo.
+    pub waiting: Option<bool>,
+    /// Até onde o vídeo já chegou, em segundos.
+    pub cached: Option<f64>,
+    pub chapters: Vec<Chapter>,
+    pub tracks: Vec<Track>,
+    pub dwidth: Option<i64>,
+    pub dheight: Option<i64>,
+    pub osd: Option<Osd>,
+    pub fps: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chapter {
+    pub time: f64,
+    pub title: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Audio,
+    Sub,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub id: i64,
+    pub kind: TrackKind,
+    pub lang: Option<String>,
+    pub title: Option<String>,
+    pub codec: Option<String>,
+    pub channels: Option<i64>,
+    pub selected: bool,
+}
+
+/// Área do vídeo na janela do mpv: tamanho e margens pretas, em pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Osd {
+    pub w: i64,
+    pub h: i64,
+    pub mt: i64,
+    pub mb: i64,
+    pub ml: i64,
+    pub mr: i64,
+}
+
+pub fn has_sub_lang(tracks: &[Track], langs: &[&str]) -> bool {
+    tracks.iter().any(|t| t.kind == TrackKind::Sub && t.lang.as_deref().is_some_and(|l| langs.contains(&l.to_lowercase().as_str())))
+}
+
+const OBSERVED: [&str; 13] = [
+    "pause",
+    "time-pos",
+    "duration",
+    "volume",
+    "mute",
+    "paused-for-cache",
+    "demuxer-cache-time",
+    "chapter-list",
+    "track-list",
+    "dwidth",
+    "dheight",
+    "osd-dimensions",
+    "container-fps",
+];
+
+#[derive(Default)]
+struct Watch {
+    state: State,
+    /// Entre o `load` e o `start-file` o que chega ainda é do arquivo anterior.
+    stale: bool,
+}
+
+impl Watch {
+    fn reset(&mut self) {
+        let old = std::mem::take(&mut self.state);
+        self.state = State { pause: old.pause, volume: old.volume, mute: old.mute, osd: old.osd, ..State::default() };
+    }
+
+    fn apply(&mut self, name: &str, data: &Value) {
+        if self.stale && !matches!(name, "pause" | "volume" | "mute" | "osd-dimensions") {
+            return;
+        }
+        let s = &mut self.state;
+        let text = |v: &Value| v.as_str().map(str::to_owned);
+        let list = || data.as_array().map(Vec::as_slice).unwrap_or_default();
+        match name {
+            "pause" => s.pause = data.as_bool().unwrap_or(false),
+            "time-pos" => s.time = data.as_f64(),
+            "duration" => s.duration = data.as_f64(),
+            "volume" => s.volume = data.as_f64(),
+            "mute" => s.mute = data.as_bool().unwrap_or(false),
+            "paused-for-cache" => s.waiting = data.as_bool(),
+            "demuxer-cache-time" => s.cached = data.as_f64(),
+            "chapter-list" => {
+                s.chapters = list()
+                    .iter()
+                    .filter_map(|c| Some(Chapter { time: c["time"].as_f64()?, title: text(&c["title"]).unwrap_or_default() }))
+                    .collect()
+            }
+            "track-list" => {
+                s.tracks = list()
+                    .iter()
+                    .filter_map(|t| {
+                        let kind = match t["type"].as_str()? {
+                            "audio" => TrackKind::Audio,
+                            "sub" => TrackKind::Sub,
+                            _ => return None,
+                        };
+                        Some(Track {
+                            id: t["id"].as_i64()?,
+                            kind,
+                            lang: text(&t["lang"]),
+                            title: text(&t["title"]),
+                            codec: text(&t["codec"]),
+                            channels: t["demux-channel-count"].as_i64(),
+                            selected: t["selected"] == true,
+                        })
+                    })
+                    .collect()
+            }
+            "dwidth" => s.dwidth = data.as_i64(),
+            "dheight" => s.dheight = data.as_i64(),
+            "osd-dimensions" => {
+                let n = |k: &str| data[k].as_i64();
+                s.osd = (|| Some(Osd { w: n("w")?, h: n("h")?, mt: n("mt")?, mb: n("mb")?, ml: n("ml")?, mr: n("mr")? }))();
+            }
+            "container-fps" => s.fps = data.as_f64(),
+            _ => {}
+        }
+    }
 }
 
 /// Quem escuta os eventos; `None` = o mpv já fechou.
@@ -41,7 +183,8 @@ pub struct Mpv {
     // Conexão só de comandos (eventos desligados nela).
     ipc: Ipc,
     listeners: Listeners,
-    // Fecha por último (Drop dos campos): KILL_ON_JOB_CLOSE derruba o que o mpv tiver aberto (ex.: thumbfast).
+    watch: Arc<Mutex<Watch>>,
+    // Fecha por último (Drop dos campos): KILL_ON_JOB_CLOSE derruba o que o mpv tiver aberto.
     _job: OwnedHandle,
 }
 
@@ -93,29 +236,75 @@ impl Ipc {
             Err(RecvTimeoutError::Disconnected) => bail!("mpv fechou o IPC"),
         }
     }
+
+    /// Entra na mesma fila do `request` e não espera: a resposta é descartada.
+    fn send(&self, args: &[&str]) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send((id, request_line(args, id), channel().0));
+    }
 }
 
 impl Mpv {
-    /// `wid` 0 = janela própria do mpv (testes).
-    pub fn spawn(mpv_exe: &Path, wid: isize, pipe: &str) -> anyhow::Result<Mpv> {
+    /// `wid` 0 = janela própria do mpv (testes). `data` = onde os shaders compilados ficam guardados.
+    pub fn spawn(mpv_exe: &Path, wid: isize, pipe: &str, data: &Path) -> anyhow::Result<Mpv> {
         let job = new_kill_on_close_job()?;
         let mut cmd = Command::new(mpv_exe);
         if wid != 0 {
             cmd.arg(format!("--wid={wid}"));
         }
+        let mut shader_cache = std::ffi::OsString::from("--gpu-shader-cache-dir=");
+        shader_cache.push(data.join("shader-cache"));
         let mut child = cmd
             .args([
+                "--no-config",
+                "--profile=high-quality",
                 "--idle=yes",
-                "--fullscreen=no",
                 "--force-window=yes",
                 "--vo=gpu-next",
                 "--gpu-api=d3d11",
-                "--no-window-dragging",
+                "--hwdec=auto-safe",
+                "--load-scripts=no",
+                "--osc=no",
+                "--ytdl=no",
+                "--load-stats-overlay=no",
+                "--load-console=no",
+                "--load-select=no",
+                "--load-positioning=no",
+                "--load-commands=no",
+                "--load-auto-profiles=no",
+                "--osd-level=0",
+                "--osd-bar=no",
+                "--input-builtin-bindings=no",
+                "--input-vo-keyboard=no",
+                "--input-cursor=no",
+                "--input-builtin-dragging=no",
+                "--input-builtin-drag-and-drop=no",
+                "--cursor-autohide=no",
+                // o resume é só do banco do Nagare
                 "--save-position-on-quit=no",
-                // O autosave.lua do build grava watch_later a cada 30 s mesmo assim; o resume é só do banco do Nagare.
                 "--resume-playback=no",
                 "--no-terminal",
+                "--cache=yes",
+                "--cache-secs=300",
+                "--demuxer-max-bytes=400MiB",
+                "--demuxer-max-back-bytes=100MiB",
+                "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=5",
+                "--volume-max=100",
+                "--alang=ja,jpn,jp",
+                "--slang=pt-BR,pt,por,pob,en,eng",
+                "--sub-font=Trebuchet MS",
+                "--sub-bold=yes",
+                "--sub-font-size=44",
+                "--sub-color=#FFFFFFFF",
+                "--sub-outline-size=4",
+                "--sub-outline-color=#FF000000",
+                "--sub-shadow-offset=2",
+                "--sub-back-color=#FF000000",
+                "--sub-margin-y=30",
+                // as teclas de mídia chegam ao mpv pelo Windows mesmo sem foco
+                "--input-conf=memory://PLAYPAUSE cycle pause\nPLAYONLY set pause no\nPAUSEONLY set pause yes\n",
             ])
+            .arg(shader_cache)
             .arg(format!("--input-ipc-server={pipe}"))
             // O mpv imprime "Playing: <url>"; nada dele pode chegar no nosso stdout/stderr.
             .stdin(Stdio::null())
@@ -140,8 +329,12 @@ impl Mpv {
         };
         let listeners: Listeners = Arc::new(Mutex::new(Some(Vec::new())));
         let l = listeners.clone();
-        std::thread::spawn(move || broadcast(BufReader::new(events), &l));
-        let mpv = Mpv { child, ipc: Ipc::new(reader, writer), listeners, _job: job };
+        let watch = Arc::new(Mutex::new(Watch::default()));
+        let w = watch.clone();
+        let mut again = events.try_clone()?;
+        // escreve pela mesma thread que lê: no handle síncrono não há leitura pendente nessa hora
+        std::thread::spawn(move || broadcast(BufReader::new(events), &l, &w, || { let _ = again.write_all(observe_lines(true).as_bytes()); }));
+        let mpv = Mpv { child, ipc: Ipc::new(reader, writer), listeners, watch, _job: job };
         mpv.command(&["disable_event", "all"])?;
         Ok(mpv)
     }
@@ -151,31 +344,28 @@ impl Mpv {
         self.ipc.request(args)
     }
 
+    /// Como `command`, sem esperar: para a thread da tela. A ordem das chamadas é mantida.
+    pub fn send(&self, args: &[&str]) {
+        self.ipc.send(args);
+    }
+
+    pub fn state(&self) -> State {
+        self.watch.lock().unwrap().state.clone()
+    }
+
     /// `start` em segundos; o resume vem do banco do Nagare, não do watch_later do mpv.
-    pub fn load(&self, url: &str, title: &str, start: Option<f64>) -> anyhow::Result<()> {
+    pub fn load(&self, url: &str, title: &str, start: Option<f64>) -> anyhow::Result<i64> {
+        {
+            let mut watch = self.watch.lock().unwrap();
+            watch.reset();
+            watch.stale = true;
+        }
         // mpv >= 0.38: o 3º argumento posicional é o índice, as opções vão no 4º.
-        self.command(&["loadfile", url, "replace", "-1", &load_options(title, start)])
-            .map(|_| ())
-    }
-
-    pub fn set_fullscreen(&self, on: bool) {
-        let _ = self.command(&["set", "fullscreen", if on { "yes" } else { "no" }]);
-    }
-
-    pub fn time_pos(&self) -> Option<f64> {
-        self.command(&["get_property", "time-pos"]).ok()?.as_f64()
-    }
-
-    pub fn duration(&self) -> Option<f64> {
-        self.command(&["get_property", "duration"]).ok()?.as_f64()
-    }
-
-    /// `None` = o mpv não respondeu a lista de faixas.
-    pub fn has_sub_lang(&self, langs: &[&str]) -> Option<bool> {
-        let tracks = self.command(&["get_property", "track-list"]).ok()?;
-        Some(tracks.as_array()?.iter().any(|t| {
-            t["type"] == "sub" && t["lang"].as_str().is_some_and(|l| langs.contains(&l.to_lowercase().as_str()))
-        }))
+        let loaded = self.command(&["loadfile", url, "replace", "-1", &load_options(title, start)]);
+        if loaded.is_err() {
+            self.watch.lock().unwrap().stale = false;
+        }
+        loaded.map(|v| v["playlist_entry_id"].as_i64().unwrap_or_default())
     }
 
     /// Só vê eventos de depois da chamada. Termina com `Shutdown`, também quando o mpv cai.
@@ -208,7 +398,7 @@ impl Drop for Mpv {
     }
 }
 
-fn new_kill_on_close_job() -> anyhow::Result<OwnedHandle> {
+pub(super) fn new_kill_on_close_job() -> anyhow::Result<OwnedHandle> {
     unsafe {
         let job = CreateJobObjectW(None, None).context("CreateJobObjectW")?;
         let job = OwnedHandle::from_raw_handle(job.0);
@@ -226,7 +416,7 @@ fn new_kill_on_close_job() -> anyhow::Result<OwnedHandle> {
 }
 
 // Processo recém-criado com CREATE_SUSPENDED tem uma thread só; acha pelo snapshot e solta.
-fn resume(pid: u32) -> anyhow::Result<()> {
+pub(super) fn resume(pid: u32) -> anyhow::Result<()> {
     unsafe {
         let snap = OwnedHandle::from_raw_handle(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)?.0);
         let snap = HANDLE(snap.as_raw_handle());
@@ -247,7 +437,7 @@ fn resume(pid: u32) -> anyhow::Result<()> {
 }
 
 // O pipe só existe depois que o mpv sobe, e entre uma conexão e outra pode vir ERROR_PIPE_BUSY: tenta por 5 s.
-fn connect(pipe: &str, mut child: Option<&mut Child>) -> anyhow::Result<File> {
+pub(super) fn connect(pipe: &str, mut child: Option<&mut Child>) -> anyhow::Result<File> {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
         match OpenOptions::new().read(true).write(true).open(pipe) {
@@ -266,21 +456,54 @@ fn connect(pipe: &str, mut child: Option<&mut Child>) -> anyhow::Result<File> {
 
 fn connect_events(pipe: &str) -> anyhow::Result<File> {
     let mut file = connect(pipe, None)?;
-    file.write_all(format!("{}\n", json!({ "command": ["observe_property", 1, "fullscreen"] })).as_bytes())?;
+    file.write_all(observe_lines(false).as_bytes())?;
     Ok(file)
 }
 
-fn broadcast(events: impl BufRead, listeners: &Mutex<Option<Vec<Sender<MpvEvent>>>>) {
+// Observar de novo faz o mpv mandar o valor atual mesmo que seja igual ao do arquivo anterior.
+fn observe_lines(again: bool) -> String {
+    let mut lines = String::new();
+    for (id, name) in (1..).zip(OBSERVED) {
+        if again {
+            lines.push_str(&format!("{}\n", json!({ "command": ["unobserve_property", id] })));
+        }
+        lines.push_str(&format!("{}\n", json!({ "command": ["observe_property", id, name] })));
+    }
+    lines
+}
+
+fn broadcast(
+    events: impl BufRead,
+    listeners: &Mutex<Option<Vec<Sender<MpvEvent>>>>,
+    watch: &Mutex<Watch>,
+    mut observe_again: impl FnMut(),
+) {
     for line in events.lines() {
         let Ok(line) = line else { break };
-        match parse_event(&line) {
-            Some(MpvEvent::Shutdown) => break,
-            Some(ev) => {
-                if let Some(l) = listeners.lock().unwrap().as_mut() {
-                    l.retain(|tx| tx.send(ev).is_ok());
+        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        match v["event"].as_str() {
+            Some("property-change") => {
+                if let Some(name) = v["name"].as_str() {
+                    watch.lock().unwrap().apply(name, &v["data"]);
                 }
             }
-            None => {}
+            Some("start-file") => {
+                {
+                    let mut watch = watch.lock().unwrap();
+                    watch.stale = false;
+                    watch.reset();
+                }
+                observe_again();
+            }
+            _ => match parse_event(&v) {
+                Some(MpvEvent::Shutdown) => break,
+                Some(ev) => {
+                    if let Some(l) = listeners.lock().unwrap().as_mut() {
+                        l.retain(|tx| tx.send(ev.clone()).is_ok());
+                    }
+                }
+                None => {}
+            },
         }
     }
     for tx in listeners.lock().unwrap().take().into_iter().flatten() {
@@ -305,12 +528,14 @@ fn parse_response(line: &str, id: u64) -> Option<Result<Value, String>> {
 }
 
 // EndFile só no fim de verdade: "stop" (trocar de arquivo), "quit" e "error" não marcam episódio como terminado.
-fn parse_event(line: &str) -> Option<MpvEvent> {
-    let v: Value = serde_json::from_str(line).ok()?;
-    match v.get("event")?.as_str()? {
+fn parse_event(v: &Value) -> Option<MpvEvent> {
+    match v["event"].as_str()? {
         "end-file" if v["reason"] == "eof" => Some(MpvEvent::EndFile),
+        "end-file" if v["reason"] == "error" => Some(MpvEvent::Failed {
+            entry: v["playlist_entry_id"].as_i64().unwrap_or_default(),
+            error: v["file_error"].as_str().unwrap_or_default().to_owned(),
+        }),
         "shutdown" => Some(MpvEvent::Shutdown),
-        "property-change" if v["name"] == "fullscreen" => v["data"].as_bool().map(MpvEvent::Fullscreen),
         _ => None,
     }
 }
@@ -325,7 +550,7 @@ fn load_options(title: &str, start: Option<f64>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -350,12 +575,45 @@ mod tests {
 
     #[test]
     fn parse_event_only_eof_and_shutdown() {
-        assert_eq!(parse_event(r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#), Some(MpvEvent::EndFile));
-        assert_eq!(parse_event(r#"{"event":"end-file","reason":"stop"}"#), None);
-        assert_eq!(parse_event(r#"{"event":"shutdown"}"#), Some(MpvEvent::Shutdown));
-        assert_eq!(parse_event(r#"{"event":"playback-restart"}"#), None);
-        assert_eq!(parse_event(r#"{"event":"property-change","id":1,"name":"fullscreen","data":true}"#), Some(MpvEvent::Fullscreen(true)));
-        assert_eq!(parse_event(r#"{"request_id":1,"error":"success"}"#), None);
+        let event = |line: &str| parse_event(&serde_json::from_str(line).unwrap());
+        assert_eq!(event(r#"{"event":"end-file","reason":"eof","playlist_entry_id":1}"#), Some(MpvEvent::EndFile));
+        assert_eq!(event(r#"{"event":"end-file","reason":"stop"}"#), None);
+        assert_eq!(event(r#"{"event":"shutdown"}"#), Some(MpvEvent::Shutdown));
+        assert_eq!(
+            event(r#"{"event":"end-file","reason":"error","playlist_entry_id":3,"file_error":"loading failed"}"#),
+            Some(MpvEvent::Failed { entry: 3, error: "loading failed".into() })
+        );
+        assert_eq!(event(r#"{"event":"playback-restart"}"#), None);
+        assert_eq!(event(r#"{"request_id":1,"error":"success"}"#), None);
+    }
+
+    #[test]
+    fn state_follows_properties_and_resets_on_a_new_file() {
+        let mut w = Watch::default();
+        w.apply("pause", &json!(true));
+        w.apply("volume", &json!(40.0));
+        w.apply("time-pos", &json!(12.5));
+        w.apply("chapter-list", &json!([{ "time": 0.0, "title": "Abertura" }, { "time": 90.0 }]));
+        w.apply("track-list", &json!([
+            { "id": 1, "type": "video" },
+            { "id": 1, "type": "audio", "lang": "jpn", "codec": "aac", "demux-channel-count": 2, "selected": true },
+            { "id": 1, "type": "sub", "lang": "POR", "external": false },
+        ]));
+        w.apply("osd-dimensions", &json!({ "w": 1600, "h": 900, "mt": 0, "mb": 0, "ml": 2, "mr": 2 }));
+        assert_eq!(w.state.time, Some(12.5));
+        assert_eq!(w.state.chapters.len(), 2);
+        assert_eq!(w.state.tracks.len(), 2);
+        assert!(has_sub_lang(&w.state.tracks, &["por"]) && !has_sub_lang(&w.state.tracks, &["jpn"]));
+        w.apply("time-pos", &Value::Null);
+        assert_eq!(w.state.time, None);
+        w.apply("duration", &json!(100.0));
+        w.reset();
+        w.stale = true;
+        // o que ainda é do arquivo anterior não entra
+        w.apply("duration", &json!(100.0));
+        assert_eq!((w.state.duration, w.state.tracks.len()), (None, 0));
+        assert_eq!((w.state.pause, w.state.volume), (true, Some(40.0)));
+        assert_eq!(w.state.osd.map(|o| (o.w, o.ml)), Some((1600, 2)));
     }
 
     #[test]
@@ -396,8 +654,11 @@ mod tests {
         let (a, b) = (listen(), listen());
         drop(listen());
         let (r, mut w) = std::io::pipe().unwrap();
+        let watch = Mutex::new(Watch { stale: true, ..Watch::default() });
+        let again = AtomicU64::new(0);
         std::thread::scope(|s| {
-            s.spawn(|| broadcast(BufReader::new(r), &listeners));
+            s.spawn(|| broadcast(BufReader::new(r), &listeners, &watch, || { again.fetch_add(1, Ordering::Relaxed); }));
+            w.write_all(b"{\"event\":\"start-file\"}\n{\"event\":\"property-change\",\"name\":\"duration\",\"data\":3.0}\n").unwrap();
             w.write_all(b"{\"event\":\"end-file\",\"reason\":\"eof\"}\n").unwrap();
             assert_eq!(a.recv_timeout(IPC_TIMEOUT), Ok(MpvEvent::EndFile));
             assert_eq!(b.recv_timeout(IPC_TIMEOUT), Ok(MpvEvent::EndFile));
@@ -406,27 +667,38 @@ mod tests {
         });
         assert_eq!((a.try_recv(), b.try_recv()), (Ok(MpvEvent::Shutdown), Ok(MpvEvent::Shutdown)));
         assert!(listeners.lock().unwrap().is_none());
+        assert_eq!((again.load(Ordering::Relaxed), watch.lock().unwrap().state.duration), (1, Some(3.0)));
     }
 
     // Os testes abaixo precisam do mpv/ da Task 3 (scripts/setup-mpv.ps1).
-    const MPV_EXE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/mpv/mpv.exe");
+    pub(in crate::player) const MPV_EXE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/mpv/mpv.exe");
 
     fn spawn(name: &str) -> Mpv {
-        Mpv::spawn(Path::new(MPV_EXE), 0, &format!(r"\\.\pipe\nagare-test-{}-{name}", std::process::id())).unwrap()
+        Mpv::spawn(Path::new(MPV_EXE), 0, &format!(r"\\.\pipe\nagare-test-{}-{name}", std::process::id()), &data_dir()).unwrap()
     }
 
-    // O mpv manda o estado da tela cheia assim que começa a ser observado.
+    fn data_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("nagare-test-{}-dados", std::process::id()))
+    }
+
     fn next_event(events: &Receiver<MpvEvent>) -> MpvEvent {
+        events.recv_timeout(Duration::from_secs(15)).unwrap()
+    }
+
+    fn wait_for(mpv: &Mpv, what: &str, ok: impl Fn(&State) -> bool) -> State {
+        let end = Instant::now() + Duration::from_secs(5);
         loop {
-            match events.recv_timeout(Duration::from_secs(15)).unwrap() {
-                MpvEvent::Fullscreen(_) => {}
-                ev => return ev,
+            let state = mpv.state();
+            if ok(&state) {
+                return state;
             }
+            assert!(Instant::now() < end, "{what} não apareceu em 5 s: {state:?}");
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
-    // Clipe de 3 s numa pasta só dele (o autoload.lua enfileiraria vizinhos).
-    fn short_clip(name: &str) -> String {
+    // Clipe de 3 s numa pasta só dele.
+    pub(in crate::player) fn short_clip(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("nagare-test-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("clip.mkv");
@@ -440,7 +712,7 @@ mod tests {
         path.display().to_string()
     }
 
-    fn pid_alive(pid: u32) -> bool {
+    pub(in crate::player) fn pid_alive(pid: u32) -> bool {
         let out = Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).contains(&pid.to_string())
     }
@@ -449,26 +721,39 @@ mod tests {
     #[ignore]
     fn player_load_gives_time_pos() {
         let mpv = spawn("timepos");
-        mpv.load(&short_clip("timepos"), "Teste, com vírgula", Some(1.0)).unwrap();
-        let end = Instant::now() + Duration::from_secs(5);
-        let pos = loop {
-            if let Some(p) = mpv.time_pos() {
-                break p;
-            }
-            assert!(Instant::now() < end, "time-pos não apareceu em 5 s");
-            std::thread::sleep(Duration::from_millis(100));
-        };
-        assert!(pos >= 0.9, "start ignorado: time-pos {pos}");
+        let clip = short_clip("timepos");
+        mpv.load(&clip, "Teste, com vírgula", Some(1.0)).unwrap();
+        let state = wait_for(&mpv, "time-pos", |s| s.time.is_some() && s.duration.is_some());
+        assert!(state.time.unwrap() >= 0.9, "start ignorado: {:?}", state.time);
         assert_eq!(mpv.command(&["get_property", "media-title"]).unwrap(), json!("Teste, com vírgula"));
-        assert!(mpv.duration().is_some());
-        // O perfil automático do mpv-anime-build vence a linha de comando; o overlay nagare.conf corrige.
         assert_eq!(mpv.command(&["get_property", "current-gpu-context"]).unwrap(), json!("d3d11"));
+        // o mesmo arquivo de novo: valores iguais aos de antes chegam outra vez
+        mpv.load(&clip, "de novo", None).unwrap();
+        wait_for(&mpv, "estado do 2º arquivo", |s| s.duration == Some(3.0) && s.dwidth == Some(320) && s.fps.is_some());
+    }
+
+    #[test]
+    #[ignore]
+    fn player_media_keys_only_pause_and_play() {
+        let mpv = spawn("keys");
+        mpv.command(&["set", "loop-file", "inf"]).unwrap();
+        mpv.load(&short_clip("keys"), "teclas", None).unwrap();
+        wait_for(&mpv, "vídeo", |s| s.time.is_some() && !s.pause);
+        for (key, paused) in [("PLAYPAUSE", true), ("PLAYPAUSE", false), ("PAUSEONLY", true), ("PLAYONLY", false)] {
+            mpv.command(&["keypress", key]).unwrap();
+            wait_for(&mpv, key, |s| s.pause == paused);
+        }
+        for key in ["STOP", "NEXT", "q"] {
+            mpv.command(&["keypress", key]).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(mpv.responds() && mpv.state().time.is_some());
     }
 
     #[test]
     #[ignore]
     fn player_opens_another_mpv_after_a_crash() {
-        let player = crate::player::Player::new(MPV_EXE.into(), 0);
+        let player = crate::player::Player::new(MPV_EXE.into(), 0, &data_dir());
         let first = player.open().unwrap();
         let events = first.events();
         let pid = first.child.id();

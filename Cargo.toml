@@ -42,6 +42,10 @@ windows = { version = "=0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+# Cópia com uma linha mudada: ver vendor/gpui-pre-windows/src/directx_renderer.rs.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
 # Sem isso o preparo das capas fica lento demais em debug.
 [profile.dev.package.image]
 opt-level = 3

@@ -107,6 +107,15 @@ impl Db {
         Ok(())
     }
 
+    /// Ligado até a pessoa desligar.
+    pub fn aniskip(&self) -> bool {
+        self.setting("aniskip").as_deref() != Some("0")
+    }
+
+    pub fn set_aniskip(&self, on: bool) -> Result<()> {
+        self.set_setting("aniskip", if on { "1" } else { "0" })
+    }
+
     pub fn groups(&self) -> Vec<String> {
         let conn = self.0.lock().unwrap();
         let Ok(mut stmt) = conn.prepare("SELECT name FROM groups ORDER BY position") else {

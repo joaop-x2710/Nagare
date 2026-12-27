@@ -136,7 +136,7 @@ pub fn badge(text: impl Into<SharedString>, new: bool, cx: &App) -> Div {
         .child(text.into())
 }
 
-fn thousands(n: u32) -> String {
+pub(crate) fn thousands(n: u32) -> String {
     let digits = n.to_string();
     digits.chars().enumerate().flat_map(|(i, c)| (i > 0 && (digits.len() - i).is_multiple_of(3)).then_some('.').into_iter().chain([c])).collect()
 }

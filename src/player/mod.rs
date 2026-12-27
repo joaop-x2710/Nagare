@@ -1,8 +1,11 @@
 pub mod host;
 pub mod mpv;
+pub mod quality;
+pub mod subs;
+pub mod thumbs;
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering::Relaxed},
@@ -17,13 +20,14 @@ use mpv::Mpv;
 pub struct Player {
     pub exe: PathBuf,
     wid: isize,
+    data: PathBuf,
     mpv: Mutex<Option<Arc<Mpv>>>,
 }
 
 impl Player {
     /// `wid` 0 = janela própria do mpv (testes).
-    pub fn new(exe: PathBuf, wid: isize) -> Self {
-        Player { exe, wid, mpv: Mutex::default() }
+    pub fn new(exe: PathBuf, wid: isize, data: &Path) -> Self {
+        Player { exe, wid, data: data.to_owned(), mpv: Mutex::default() }
     }
 
     /// Bloqueia enquanto o mpv sobe: não chamar na thread do GPUI.
@@ -40,7 +44,7 @@ impl Player {
         }
         static OPENED: AtomicU32 = AtomicU32::new(0);
         let pipe = format!(r"\\.\pipe\nagare-{}-{}", std::process::id(), OPENED.fetch_add(1, Relaxed));
-        let mpv = Mpv::spawn(&self.exe, self.wid, &pipe).context("O player não abriu")?;
+        let mpv = Mpv::spawn(&self.exe, self.wid, &pipe, &self.data).context("O player não abriu")?;
         Ok(slot.insert(Arc::new(mpv)).clone())
     }
 

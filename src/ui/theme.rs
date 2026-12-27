@@ -189,6 +189,12 @@ pub fn font_size(monitor: f32, window: f32) -> Pixels {
     px((16. + (monitor - 1920.) / 320.).clamp(15., 18.).min((window / 87.).floor().max(16.)))
 }
 
+/// Com o player aberto o fundo do `Root` some, para o vídeo aparecer por baixo.
+pub fn see_through(on: bool, cx: &mut App) {
+    let color = if on { transparent_black() } else { Paleta::get(cx).painel };
+    Theme::global_mut(cx).tokens.background = color.into();
+}
+
 pub fn apply(prefs: Prefs, cx: &mut App) {
     let p = Paleta::new(prefs);
     cx.set_global(p);

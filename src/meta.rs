@@ -365,6 +365,20 @@ pub fn parse_episode_dates(json: &str) -> Result<HashMap<u32, String>> {
         .collect())
 }
 
+#[derive(Deserialize)]
+struct Ids {
+    mappings: Option<Sources>,
+}
+#[derive(Deserialize)]
+struct Sources {
+    mal_id: Option<i64>,
+}
+
+/// O id no MyAnimeList, que é o que o AniSkip usa.
+pub fn parse_mal_id(json: &str) -> Option<i64> {
+    serde_json::from_str::<Ids>(json).ok()?.mappings?.mal_id
+}
+
 pub fn parse_episode_images(json: &str) -> Result<HashMap<u32, String>> {
     let m: Mappings = serde_json::from_str(json).context("resposta do ani.zip inválida")?;
     Ok(m.episodes.into_iter().filter_map(|(n, e)| Some((n.parse().ok()?, e.image?))).collect())
@@ -378,6 +392,7 @@ pub struct EpisodeData {
     /// `airDateUtc` como veio.
     pub dates: HashMap<u32, String>,
     pub images: HashMap<u32, String>,
+    pub mal_id: Option<i64>,
 }
 
 impl EpisodeData {
@@ -406,6 +421,7 @@ async fn mappings(http: &reqwest::Client, id: &str) -> Option<EpisodeData> {
         keys: parse_episode_keys(&text).unwrap_or_default(),
         dates: parse_episode_dates(&text).unwrap_or_default(),
         images: parse_episode_images(&text).unwrap_or_default(),
+        mal_id: parse_mal_id(&text),
     })
 }
 
@@ -484,6 +500,13 @@ mod tests {
         let t = parse_episode_titles(include_str!("../tests/fixtures/anizip_21.json")).unwrap();
         assert_eq!(t.len(), 3);
         assert!(!t[&1].is_empty());
+    }
+
+    #[test]
+    fn mal_id_do_anizip() {
+        assert_eq!(parse_mal_id(r#"{"episodes":{},"mappings":{"mal_id":42,"anidb_id":7}}"#), Some(42));
+        assert_eq!(parse_mal_id(r#"{"episodes":{},"mappings":{}}"#), None);
+        assert_eq!(parse_mal_id(r#"{"episodes":{}}"#), None);
     }
 
     #[test]
